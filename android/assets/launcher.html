@@ -193,7 +193,9 @@ function say(text) { $("msg").textContent = text || ""; }
 
 // Desde Java si se puede: el WebView moderno bloquea esta petición (página
 // local → IP privada). El XMLHttpRequest queda para versiones viejas de la app.
-var probes = {}, nextTicket = 1;
+// Los números no se repiten entre recargas: una respuesta que llega tarde de
+// la página anterior (p. ej. la del cable) no puede tomarse por la del QR.
+var probes = {}, nextTicket = Date.now() % 100000000 * 10; // cabe en un int de Java
 window.encajeProbed = function (ticket, info) {
   var done = probes[ticket];
   delete probes[ticket];
@@ -354,9 +356,10 @@ function pollScan() {
   });
   wifiPcs = uniquePcs(scanned.concat(extraPcs));
   // Si hay cable manda el cable: por WiFi sólo se conecta solo cuando ya se
-  // sabe que por USB no hay nada. El PC de siempre entra aunque cambie su IP.
-  for (var i = 0; auto && usbMissing && i < scanned.length; i++) {
-    if (scanned[i].id === lastPc) { go(scanned[i].host, scanned[i].port, "auto"); return; }
+  // sabe que por USB no hay nada. El PC de siempre entra aunque cambie su IP,
+  // y también si se encontró por QR o IP (otra subred: la búsqueda no lo ve).
+  for (var i = 0; auto && usbMissing && i < wifiPcs.length; i++) {
+    if (wifiPcs[i].id === lastPc) { go(wifiPcs[i].host, wifiPcs[i].port, "auto"); return; }
   }
   render();
   if (!s.scanning && Date.now() >= nextScan) {
