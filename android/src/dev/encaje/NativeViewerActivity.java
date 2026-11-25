@@ -136,9 +136,19 @@ public class NativeViewerActivity extends Activity implements SurfaceHolder.Call
         Frame(boolean key, long pts, byte[] data, int off) { this.key = key; this.pts = pts; this.data = data; this.off = off; }
     }
 
+    /** Visor abierto ahora. Dos a la vez (mismo clientId) se quitaban el
+     *  monitor entre sí cada segundo: el nuevo cierra al anterior. */
+    private static NativeViewerActivity current;
+
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        NativeViewerActivity old = current;
+        current = this;
+        if (old != null && !old.isFinishing()) {
+            old.running = false;
+            old.finish();
+        }
         host = getIntent().getStringExtra(EXTRA_HOST);
         port = getIntent().getIntExtra(EXTRA_PORT, 8787);
         prefs = getSharedPreferences("encaje", MODE_PRIVATE);
@@ -889,6 +899,7 @@ public class NativeViewerActivity extends Activity implements SurfaceHolder.Call
 
     @Override
     protected void onDestroy() {
+        if (current == this) current = null;
         running = false;
         WebSocketClient v = videoWs, i = inputWs;
         if (v != null) v.close();

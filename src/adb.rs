@@ -61,8 +61,21 @@ const APP: &str = "dev.encaje";
 const ACTIVITY: &str = "dev.encaje/.MainActivity";
 
 /// Abre la app del visor (si ya está abierta, la trae al frente).
+///
+/// Con la misma intención que el icono del lanzador (MAIN + LAUNCHER,
+/// NEW_TASK | RESET_TASK_IF_NEEDED): si la tarea existe solo se trae al
+/// frente. Un `am start -n` a secas apilaba otra MainActivity encima del
+/// visor en cada reconexión USB, y los visores apilados se quitaban el
+/// monitor entre sí cada segundo.
 async fn open_app(serial: &str) {
-    match adb(&["-s", serial, "shell", "am", "start", "-n", ACTIVITY]).await {
+    let args = [
+        "-s", serial, "shell", "am", "start",
+        "-a", "android.intent.action.MAIN",
+        "-c", "android.intent.category.LAUNCHER",
+        "-f", "0x10200000",
+        "-n", ACTIVITY,
+    ];
+    match adb(&args).await {
         Some(out) if !out.contains("Error") => tracing::info!("USB: app del visor abierta en {serial}"),
         _ => tracing::warn!("USB: no se pudo abrir la app en {serial} (¿está instalada?); ábrela o ve a http://localhost"),
     }
