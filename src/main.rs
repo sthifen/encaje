@@ -8,6 +8,8 @@
 //! recibe el ratón y el teclado del PC (ver `input_only.rs`).
 
 mod adb;
+mod app_window;
+mod audio;
 mod backend;
 mod capture;
 mod clipboard;
@@ -15,17 +17,21 @@ mod diagnose;
 mod encoder;
 mod events;
 mod extras;
+mod firewall;
 mod grab_window;
 mod gui;
 mod guide;
 mod h264;
 mod input_only;
+mod integrate;
 mod lan;
 mod memguard;
+mod notch;
 mod overlay;
 mod rtc_peer;
 mod server;
 mod viewers;
+mod webcam;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -77,6 +83,59 @@ struct Args {
     /// codificadores, registro) y muestra el enlace para enviarlo
     #[arg(long, visible_alias = "diagnose")]
     diagnostico: bool,
+
+    /// Abre una app del celular (por su paquete, p. ej. com.whatsapp) en una
+    /// ventana del PC. El celular va por cable con la depuración USB activada.
+    #[arg(long, value_name = "PAQUETE")]
+    app: Option<String>,
+
+    /// Lista las apps del celular conectado (paquete, nombre e icono).
+    #[arg(long)]
+    apps: bool,
+
+    /// Celulares y tablets conectados, con su batería, en JSON (para el notch).
+    #[arg(long)]
+    estado: bool,
+
+    /// Pone las apps de los celulares conectados en el menú de aplicaciones
+    /// (y en una carpeta en GNOME), para abrirlas y fijarlas en el dock.
+    #[arg(long)]
+    integrar: bool,
+
+    /// Quita del menú todo lo que puso --integrar.
+    #[arg(long)]
+    desintegrar: bool,
+
+    /// Usa la cámara del celular como webcam del PC (aparece como «Cámara de
+    /// Encaje» en Meet, Zoom, Discord…). Necesita v4l2loopback.
+    #[arg(long)]
+    camara: bool,
+
+    /// El micrófono del celular o la tablet como micrófono del PC
+    /// («Micrófono de …» en Meet, Zoom, Discord…).
+    #[arg(long)]
+    microfono: bool,
+
+    /// El parlante del celular o la tablet como salida de audio del PC.
+    #[arg(long)]
+    parlante: bool,
+
+    /// Con --camara: la cámara de adelante (la de las selfies).
+    #[arg(long)]
+    frontal: bool,
+
+    /// Prepara la cámara virtual (carga v4l2loopback; pide la contraseña).
+    #[arg(long)]
+    preparar_camara: bool,
+
+    /// Abre el notch (o lo cierra si ya está abierto). Lo lanza la pastilla
+    /// de la barra.
+    #[arg(long)]
+    notch: bool,
+
+    /// Con --notch: dónde está la pastilla (X,Y del centro de arriba).
+    #[arg(long, value_name = "X,Y", requires = "notch")]
+    en: Option<String>,
     /// Sin escritorio: transmite una imagen sintética (pruebas de estrés y
     /// de rendimiento en contenedores)
     #[arg(long, visible_alias = "test-source", hide = true)]
@@ -131,6 +190,36 @@ fn main() -> Result<()> {
     if args.diagnostico {
         return diagnose::run_cli();
     }
+    if args.notch {
+        return notch::run(args.en.as_deref());
+    }
+    if args.camara {
+        return webcam::run(args.frontal);
+    }
+    if args.preparar_camara {
+        return webcam::prepare();
+    }
+    if args.microfono {
+        return audio::run(audio::Kind::Mic);
+    }
+    if args.parlante {
+        return audio::run(audio::Kind::Speaker);
+    }
+    if args.integrar {
+        return integrate::run();
+    }
+    if args.desintegrar {
+        return integrate::remove_all();
+    }
+    if args.estado {
+        return app_window::print_status();
+    }
+    if args.apps {
+        return app_window::print_list();
+    }
+    if let Some(package) = &args.app {
+        return app_window::run(package);
+    }
     tracing::info!(
         "Encaje {} ({}) pid {}",
         env!("CARGO_PKG_VERSION"),
@@ -146,7 +235,7 @@ fn main() -> Result<()> {
     }
     let rt = tokio::runtime::Runtime::new()?;
     let result = rt.block_on(serve(args));
-    rt.shutdown_timeout(std::time::Duration::from_secs(1));
+    rt.shutdown_timeout(std::time::Duration::from_millis(300));
     // Salir sin los destructores de las bibliotecas: el de NVENC (libnvcuvid)
     // se bloquea si el codificador sigue en marcha y el proceso no terminaría
     // nunca (la interfaz no podría cambiar de modo).
@@ -281,7 +370,13 @@ async fn serve(args: Args) -> Result<()> {
             Ok(false)
         }
     };
-    display.stop().await;
+    // Acotado: si Mutter tarda en contestar, no dejar a la interfaz (o al
+    // notch) esperando para cambiar de modo.
+    let t = std::time::Instant::now();
+    if tokio::time::timeout(std::time::Duration::from_millis(2500), display.stop()).await.is_err() {
+        tracing::warn!("el monitor tardó en cerrarse; se sale igual");
+    }
+    tracing::info!("cerrado en {} ms", t.elapsed().as_millis());
     if closed? {
         anyhow::bail!("{}", backend::CLOSED_MESSAGE);
     }

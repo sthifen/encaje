@@ -201,6 +201,33 @@ window.encajeProbed = function (ticket, info) {
   delete probes[ticket];
   if (done) done(info);
 };
+// Para el PC que eligió la persona (QR, dirección escrita): reintenta y, si
+// no hay respuesta, devuelve {error: motivo} (ver PcFinder.infoPatient).
+function probePatient(host, port, done) {
+  if (!bridge || !bridge.probePatient) { probe(host, port, done); return; }
+  var t = nextTicket++;
+  probes[t] = done;
+  bridge.probePatient(host, port, t);
+}
+
+// Lo que se le dice a la persona según por qué no contestó el PC.
+// Si se probaron varias direcciones, manda el motivo más concreto.
+var WHY_ORDER = ["refused", "blocked", "other", "timeout", "absent", "nonet"];
+function whyText(why, name, hosts) {
+  switch (why) {
+    case "refused": return name + " está en la red, pero Encaje no está compartiendo. En el PC abre Encaje y elige «Monitor» (o toca «QR»).";
+    case "blocked": return "El cortafuegos de " + name + " no deja entrar a la tablet. En la ventana de Encaje del PC, toca «QR» y luego «Abrir el cortafuegos para Encaje».";
+    case "other": return "En " + hosts + " contesta otro programa, no Encaje. ¿Es la dirección correcta?";
+    case "absent": return "No hay ningún equipo en " + hosts + ". Puede que el PC haya cambiado de dirección o esté en otra red: mira la dirección en la ventana de Encaje del PC.";
+    case "nonet": return "La tablet no tiene red. Conéctala a la misma WiFi que el PC.";
+    default: return "La tablet no llega a " + name + " (" + hosts + "). Revisa que estén en la misma WiFi. Si lo están, puede ser el cortafuegos del PC (en Encaje del PC: «QR» → «Abrir el cortafuegos») o una red que aísla los aparatos (universidad, invitados): ahí usa el cable USB.";
+  }
+}
+function worstWhy(list) {
+  for (var i = 0; i < WHY_ORDER.length; i++) if (list.indexOf(WHY_ORDER[i]) >= 0) return WHY_ORDER[i];
+  return "timeout";
+}
+
 function probe(host, port, done) {
   if (bridge && bridge.probe) {
     var t = nextTicket++;
@@ -451,12 +478,13 @@ function connectQr(link) {
   var pc = parseQr(link);
   if (!pc) { say("Ese QR no es de Encaje."); return; }
   say("Conectando con " + pc.name + "…");
-  var left = pc.hosts.length, won = false;
+  var left = pc.hosts.length, won = false, whys = [];
   pc.hosts.forEach(function (host) {
-    probe(host, pc.port, function (info) {
+    probePatient(host, pc.port, function (info) {
       left--;
       if (won) return;
-      if (info) {
+      if (info && info.error) whys.push(info.error);
+      if (info && !info.error) {
         won = true;
         var found = addFound(host, pc.port, info);
         bridge.rememberPc(found.id);
@@ -464,7 +492,7 @@ function connectQr(link) {
         if (found.owner) say("");
         else go(host, pc.port, "ask");
       } else if (!left) {
-        say("No responde " + pc.name + " (" + pc.hosts.join(", ") + "). ¿Está la tablet en la misma WiFi que el PC?");
+        say(whyText(worstWhy(whys), pc.name, pc.hosts.join(", ")));
       }
     });
   });
@@ -484,8 +512,8 @@ $("wifi-btn").onclick = function () {
   if (!a) { say("Escribe la dirección del PC, por ejemplo 192.168.1.50."); return; }
   $("host").blur();
   say("Buscando " + a.host + "…");
-  probe(a.host, a.port, function (info) {
-    if (!info) { say("No se pudo contactar con " + a.host + ":" + a.port + ". ¿Está Encaje abierto en el PC y en la misma WiFi?"); return; }
+  probePatient(a.host, a.port, function (info) {
+    if (!info || info.error) { say(whyText(info ? info.error : "timeout", a.host, a.host + ":" + a.port)); return; }
     set("host", $("host").value);
     var pc = addFound(a.host, a.port, info);
     bridge.rememberPc(pc.id);

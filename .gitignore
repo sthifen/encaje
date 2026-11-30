@@ -6,3 +6,4 @@
 /android/*.idsig
 /dist
 /promo/out/*.mp4
+__pycache__/

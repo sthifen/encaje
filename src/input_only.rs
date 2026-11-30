@@ -33,8 +33,8 @@ use crate::grab_window::{self, GrabEvent};
 use crate::clipboard::{self, Clip};
 use crate::{backend, capture, events};
 
-const SERVER_JAR: &[u8] = include_bytes!("../android/input-server.jar");
-const REMOTE_JAR: &str = "/data/local/tmp/encaje-input.jar";
+pub(crate) const SERVER_JAR: &[u8] = include_bytes!("../android/input-server.jar");
+pub(crate) const REMOTE_JAR: &str = "/data/local/tmp/encaje-input.jar";
 const SERVER_CLASS: &str = "dev.encaje.InputServer";
 const SOCKET: &str = "localabstract:encaje-input";
 
@@ -185,7 +185,9 @@ pub async fn run(env: &backend::Environment, fixed: Option<(u32, u32)>) -> Resul
             }
         };
         let result = session(env, fixed, port, &mut monitor, &grab, &mut events, &mut clip).await;
-        let _ = tokio::time::timeout(Duration::from_secs(3), server.wait()).await;
+        // Al salir no hace falta esperarlo: se va solo al cerrarse la conexión.
+        let wait = if matches!(result, Ok(End::Quit)) { 300 } else { 3000 };
+        let _ = tokio::time::timeout(Duration::from_millis(wait), server.wait()).await;
         let _ = adb(&["-s", &serial, "forward", "--remove", &format!("tcp:{port}")]).await;
         match result {
             Ok(End::Lost) => {
@@ -205,7 +207,11 @@ pub async fn run(env: &backend::Environment, fixed: Option<(u32, u32)>) -> Resul
 
     grab.detach();
     if let Some(m) = monitor {
-        m.display.stop().await;
+        let t = Instant::now();
+        if tokio::time::timeout(Duration::from_millis(2500), m.display.stop()).await.is_err() {
+            tracing::warn!("el monitor tardó en cerrarse; se sale igual");
+        }
+        tracing::info!("cerrado en {} ms", t.elapsed().as_millis());
     }
     match end {
         End::Closed => bail!("{}", backend::CLOSED_MESSAGE),

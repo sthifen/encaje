@@ -199,6 +199,12 @@ pub fn report() -> String {
     let _ = writeln!(r, "- GTK: {}.{}.{}", gtk4::major_version(), gtk4::minor_version(), gtk4::micro_version());
     let _ = writeln!(r, "- GStreamer: {}", gst_elements());
     let _ = writeln!(r, "- PipeWire: {}", run("pipewire", &["--version"]).lines().last().unwrap_or(""));
+    let _ = writeln!(r, "\n## Red");
+    let _ = writeln!(r, "- IP de la red local: {:?}", crate::lan::addresses_best_first());
+    let _ = writeln!(r, "- Cortafuegos: {}", match crate::firewall::check(8787) {
+        Some(b) => format!("{b:?} — {}", b.command(8787)),
+        None => "no estorba (o no se reconoce)".into(),
+    });
     let _ = writeln!(r, "\n## Móviles (adb)");
     let _ = writeln!(r, "```\n{}\n```", run("adb", &["devices", "-l"]));
     let _ = writeln!(r, "\n## Registro (últimas líneas de {})", log_path().display());

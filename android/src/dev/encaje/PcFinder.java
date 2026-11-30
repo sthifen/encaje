@@ -137,6 +137,82 @@ final class PcFinder {
      * bloquean las peticiones de la página local del lanzador a IP privadas.
      */
     static JSONObject info(String host, int port, int connectMs, int readMs) {
+        try {
+            return fetchInfo(host, port, connectMs, readMs);
+        } catch (IOException | JSONException e) {
+            return null;
+        }
+    }
+
+    /**
+     * Como {@link #info}, con paciencia: para cuando la persona eligió el PC
+     * (QR o dirección escrita). El primer contacto por WiFi puede tardar
+     * varios segundos (la tablet saliendo del ahorro de energía, el ARP de un
+     * equipo nuevo), así que se reintenta. Si no hay respuesta devuelve
+     * {@code {"error": motivo}}: "refused" (el PC está pero Encaje no escucha),
+     * "blocked" (un cortafuegos lo rechaza al momento), "absent" (nadie tiene
+     * esa IP: el PC cambió de dirección o está en otra red), "timeout" (no
+     * contesta: cortafuegos que descarta, o una WiFi que aísla los aparatos),
+     * "nonet" (sin red) u "other".
+     */
+    static JSONObject infoPatient(String host, int port) {
+        String why = null;
+        int[] waits = {2500, 4000, 6000};
+        for (int i = 0; i < waits.length; i++) {
+            long start = android.os.SystemClock.elapsedRealtime();
+            String now;
+            try {
+                JSONObject info = fetchInfo(host, port, waits[i], 4000);
+                if (info != null) return info;
+                why = "other"; // contesta, pero no es Encaje
+                break;
+            } catch (java.net.SocketTimeoutException e) {
+                now = "timeout";
+            } catch (java.net.NoRouteToHostException e) {
+                now = unreachable(start);
+            } catch (java.net.ConnectException e) {
+                String m = String.valueOf(e.getMessage());
+                if (m.contains("ECONNREFUSED")) now = "refused";
+                else if (m.contains("EHOSTUNREACH")) now = unreachable(start);
+                else if (m.contains("ENETUNREACH")) now = "nonet";
+                else if (m.contains("ETIMEDOUT")) now = "timeout";
+                else now = "other";
+            } catch (IOException | JSONException e) {
+                now = "other";
+            }
+            android.util.Log.i("Encaje", "probar " + host + ":" + port + " intento " + (i + 1) + ": " + now);
+            // Un intento puede fallar por algo genérico después de uno claro: manda el más concreto.
+            if (why == null || rank(now) < rank(why)) why = now;
+            if (why.equals("refused") || why.equals("nonet")) break; // no va a cambiar
+        }
+        try {
+            return new JSONObject().put("error", why);
+        } catch (JSONException e) {
+            return null;
+        }
+    }
+
+    private static int rank(String why) {
+        switch (why) {
+            case "refused": return 0;
+            case "blocked": return 1;
+            case "nonet": return 2;
+            case "absent": return 3;
+            case "timeout": return 4;
+            default: return 5;
+        }
+    }
+
+    /**
+     * EHOSTUNREACH sale en dos casos: un cortafuegos que rechaza (ICMP, llega
+     * en milisegundos) o una IP sin nadie detrás (falla el ARP, tarda unos
+     * segundos). Se distinguen por el tiempo.
+     */
+    private static String unreachable(long start) {
+        return android.os.SystemClock.elapsedRealtime() - start < 1000 ? "blocked" : "absent";
+    }
+
+    private static JSONObject fetchInfo(String host, int port, int connectMs, int readMs) throws IOException, JSONException {
         try (Socket s = new Socket()) {
             s.connect(new InetSocketAddress(host, port), connectMs);
             s.setSoTimeout(readMs);
@@ -152,8 +228,6 @@ final class PcFinder {
             if (start < 0) return null;
             JSONObject info = new JSONObject(text.substring(start + 4));
             return info.has("auto_size") ? info : null; // si no, otro servicio en ese puerto
-        } catch (IOException | JSONException e) {
-            return null;
         }
     }
 }

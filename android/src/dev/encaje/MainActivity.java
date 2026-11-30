@@ -200,6 +200,22 @@ public class MainActivity extends Activity {
             }, "encaje-probe").start();
         }
 
+        /**
+         * Como {@link #probe}, con reintentos y el motivo si falla
+         * ({@code {"error": …}}): para el PC que eligió la persona.
+         */
+        @JavascriptInterface
+        public void probePatient(String host, int port, int ticket) {
+            new Thread(() -> {
+                org.json.JSONObject info = PcFinder.infoPatient(host, port);
+                String js = "window.encajeProbed && encajeProbed(" + ticket + "," + (info == null ? "null" : info.toString()) + ")";
+                runOnUiThread(() -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) web.evaluateJavascript(js, null);
+                    else web.loadUrl("javascript:" + js);
+                });
+            }, "encaje-probe").start();
+        }
+
         /** Leer el QR del PC necesita Camera2 (Android 5) y una cámara. */
         @JavascriptInterface
         public boolean canScan() {

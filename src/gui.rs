@@ -214,6 +214,7 @@ button.help {
 }
 button.help.qr { min-width: 36px; font-size: 10px; letter-spacing: 1px; }
 button.help.on { background: #00C3E3; color: #0B2A33; border-color: #00C3E3; }
+.qr-warn { font-size: 14px; color: #ffb020; }
 .qr-address { font-family: monospace; font-size: 26px; font-weight: 600; color: #00C3E3; }
 .guide { color: #F4F5F8; }
 .guide-label { font-size: 12px; color: #AEB3C2; }
@@ -394,11 +395,7 @@ fn build(app: &gtk::Application) {
     {
         let state = state.clone();
         qr_button.connect_clicked(move |_| {
-            let mut s = state.borrow_mut();
-            s.show_qr = !s.show_qr;
-            if s.show_qr {
-                close_guide(&mut s);
-            }
+            toggle_qr(&mut state.borrow_mut());
         });
     }
     tools.append(&qr_button);
@@ -500,11 +497,7 @@ fn build(app: &gtk::Application) {
     {
         let state = state.clone();
         wifi.connect_clicked(move |_| {
-            let mut s = state.borrow_mut();
-            s.show_qr = !s.show_qr;
-            if s.show_qr {
-                close_guide(&mut s);
-            }
+            toggle_qr(&mut state.borrow_mut());
         });
     }
     footer.append(&wifi);
@@ -560,6 +553,7 @@ fn build(app: &gtk::Application) {
                 None => pages.set_visible_child_name("cards"),
             }
             if s.show_qr {
+                qr_ui.check_firewall();
                 qr_button.add_css_class("on");
             } else {
                 qr_button.remove_css_class("on");
@@ -674,6 +668,12 @@ struct QrUi {
     others: gtk::Label,
     link: Rc<RefCell<Option<qrcode::QrCode>>>,
     shown: RefCell<Option<String>>,
+    /// Aviso del cortafuegos: texto y botón para abrirlo.
+    firewall: gtk::Box,
+    firewall_text: gtk::Label,
+    /// Lo último que se supo del cortafuegos, y cuándo se miró.
+    blocked: Rc<RefCell<Option<crate::firewall::Blocked>>>,
+    checked: Rc<std::cell::Cell<Option<Instant>>>,
 }
 
 impl QrUi {
@@ -717,6 +717,54 @@ impl QrUi {
         let body = new_label("guide-body");
         body.set_text("En la tablet, abre Encaje y toca «Escanear QR». Con la cámara de un celular se abre en el navegador.");
 
+        // Si el cortafuegos no deja entrar, la tablet lee el QR y no conecta.
+        let firewall = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        firewall.set_visible(false);
+        let firewall_text = gtk::Label::new(None);
+        firewall_text.add_css_class("qr-warn");
+        firewall_text.set_xalign(0.0);
+        firewall_text.set_wrap(true);
+        firewall_text.set_max_width_chars(34);
+        firewall_text.set_selectable(true);
+        firewall.append(&firewall_text);
+        let open_fw = gtk::Button::with_label("Abrir el cortafuegos para Encaje");
+        open_fw.add_css_class("ghost");
+        open_fw.set_halign(gtk::Align::Start);
+        firewall.append(&open_fw);
+        text.append(&firewall);
+        let blocked: Rc<RefCell<Option<crate::firewall::Blocked>>> = Rc::new(RefCell::new(None));
+        let checked: Rc<std::cell::Cell<Option<Instant>>> = Rc::new(std::cell::Cell::new(None));
+        {
+            let blocked = blocked.clone();
+            let checked = checked.clone();
+            let firewall_text = firewall_text.clone();
+            open_fw.connect_clicked(move |button| {
+                let Some(b) = blocked.borrow().clone() else { return };
+                let port = config_port();
+                button.set_sensitive(false);
+                firewall_text.set_text("Pidiendo permiso para abrir el cortafuegos…");
+                let button = button.clone();
+                let firewall_text = firewall_text.clone();
+                let checked = checked.clone();
+                glib::spawn_future_local(async move {
+                    let result = gtk::gio::spawn_blocking(move || crate::firewall::open(port, &b).map_err(|e| e.to_string())).await;
+                    button.set_sensitive(true);
+                    match result {
+                        Ok(Ok(())) => {
+                            tracing::info!("cortafuegos abierto para el puerto {port}");
+                            firewall_text.set_text("Listo: el cortafuegos ya deja entrar a la tablet.");
+                        }
+                        Ok(Err(e)) => {
+                            tracing::warn!("no se pudo abrir el cortafuegos: {e}");
+                            firewall_text.set_text("No se pudo abrir. Puedes hacerlo a mano en una terminal.");
+                        }
+                        Err(_) => {}
+                    }
+                    checked.set(None); // volver a mirar
+                });
+            });
+        }
+
         let done = gtk::Button::with_label("Listo");
         done.add_css_class("ghost");
         done.set_halign(gtk::Align::Start);
@@ -728,9 +776,35 @@ impl QrUi {
         text.append(&done);
         root.append(&text);
 
-        let ui = Self { root, code, name, address, others, link, shown: RefCell::new(None) };
+        let ui = Self { root, code, name, address, others, link, shown: RefCell::new(None), firewall, firewall_text, blocked, checked };
         ui.refresh();
         ui
+    }
+
+    /// Mira el cortafuegos en segundo plano, como mucho cada 10 s, mientras
+    /// se enseña el QR.
+    fn check_firewall(&self) {
+        if self.checked.get().is_some_and(|t| t.elapsed() < Duration::from_secs(10)) {
+            return;
+        }
+        self.checked.set(Some(Instant::now()));
+        let port = config_port();
+        let (blocked, firewall, text) = (self.blocked.clone(), self.firewall.clone(), self.firewall_text.clone());
+        glib::spawn_future_local(async move {
+            let Ok(found) = gtk::gio::spawn_blocking(move || crate::firewall::check(port)).await else { return };
+            if *blocked.borrow() == found {
+                return;
+            }
+            match &found {
+                Some(b) => {
+                    tracing::info!("cortafuegos: {b:?}");
+                    text.set_text(&format!("{} Si la tablet lee el QR y no conecta, es esto.\n{}", b.explain(), b.command(port)));
+                    firewall.set_visible(true);
+                }
+                None => firewall.set_visible(false),
+            }
+            *blocked.borrow_mut() = found;
+        });
     }
 
     /// Rehace el QR si cambió la red (otra WiFi, se enchufó el cable…).
@@ -980,26 +1054,56 @@ fn spawn_adb_poller(polling: Arc<AtomicBool>, tx: mpsc::Sender<Msg>) {
 
 /// Cierra los servidores que sigan abiertos de antes (lanzados a mano o de
 /// una interfaz que se cerró mal): cada uno crea su monitor virtual.
-fn stop_strays() {
-    let Some(name) = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_owned())) else { return };
+/// Banderas de los procesos de Encaje que no son un servidor de monitor o de
+/// ratón y teclado: el notch, la cámara, las apps en ventana, consultas…
+const NOT_SERVER: &[&str] = &[
+    "--gui", "--overlay", "--notch", "--camara", "--microfono", "--parlante", "--app", "--apps", "--estado", "--integrar",
+    "--preparar-camara", "--diagnostico", "--diagnose",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Proc {
+    Gui,
+    Monitor,
+    Input,
+}
+
+/// Los servidores de Encaje abiertos y la interfaz (`--gui`), sin contar
+/// este proceso.
+pub fn encaje_processes() -> Vec<(i32, Proc)> {
+    let Some(name) = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_owned())) else { return vec![] };
     let me = std::process::id();
-    let strays: Vec<i32> = std::fs::read_dir("/proc")
+    std::fs::read_dir("/proc")
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
         .filter(|&pid| pid != me)
-        .filter(|pid| {
-            let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else { return false };
+        .filter_map(|pid| {
+            let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
             let mut args = cmdline.split(|&b| b == 0).filter(|a| !a.is_empty());
-            let is_ours = args
-                .next()
-                .and_then(|a0| std::path::Path::new(std::ffi::OsStr::from_bytes(a0)).file_name().map(|n| n == name))
-                .unwrap_or(false);
-            is_ours && !args.any(|a| a == b"--gui" || a == b"--overlay")
+            let a0 = args.next()?;
+            if std::path::Path::new(std::ffi::OsStr::from_bytes(a0)).file_name()? != name {
+                return None;
+            }
+            let args: Vec<&[u8]> = args.collect();
+            if args.iter().any(|a| *a == b"--gui") {
+                return Some((pid as i32, Proc::Gui));
+            }
+            if args.iter().any(|a| NOT_SERVER.iter().any(|f| f.as_bytes() == *a)) {
+                return None;
+            }
+            let input = args.iter().any(|a| *a == b"--input-only" || *a == b"--solo-entrada");
+            Some((pid as i32, if input { Proc::Input } else { Proc::Monitor }))
         })
-        .map(|pid| pid as i32)
-        .collect();
+        .collect()
+}
+
+/// Cierra los servidores que sigan abiertos de antes (lanzados a mano o de
+/// una interfaz que se cerró mal): cada uno crea su monitor virtual. No toca
+/// el notch, la cámara ni las apps en ventana.
+fn stop_strays() {
+    let strays: Vec<i32> = encaje_processes().into_iter().filter(|(_, k)| *k != Proc::Gui).map(|(pid, _)| pid).collect();
     if strays.is_empty() {
         return;
     }
@@ -1014,6 +1118,20 @@ fn stop_strays() {
     }
     for pid in strays.iter().filter(|p| alive(p)) {
         unsafe { libc::kill(*pid, libc::SIGKILL) };
+    }
+}
+
+/// Muestra u oculta el QR. Por WiFi sólo entra el modo monitor (el de ratón
+/// y teclado va por cable), y su servidor sólo escucha mientras ese modo está
+/// elegido: sin esto la tablet leía el QR y no encontraba a nadie.
+fn toggle_qr(s: &mut State) {
+    s.show_qr = !s.show_qr;
+    if s.show_qr {
+        close_guide(s);
+        if s.wanted != Some(Mode::Monitor) {
+            tracing::info!("QR abierto: se activa el modo monitor para que la tablet pueda entrar por WiFi");
+            set_wanted(s, Some(Mode::Monitor));
+        }
     }
 }
 
@@ -1179,7 +1297,7 @@ fn config_dir() -> PathBuf {
 }
 
 /// Opciones de ~/.config/encaje.conf (las mismas que el lanzador).
-fn config_args() -> Vec<String> {
+pub fn config_args() -> Vec<String> {
     let conf = std::fs::read_to_string(config_dir().join("encaje.conf")).unwrap_or_default();
     conf.lines()
         .filter(|l| !l.trim_start().starts_with('#'))

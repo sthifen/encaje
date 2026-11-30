@@ -1,0 +1,23 @@
+/* El notch de Encaje. Lo único con identidad propia: negro, redondeado,
+   el verde azulado de Sync Tablet como acento. */
+
+.encaje-island {
+  background-color: #000000;
+  border-radius: 999px;
+  color: #ffffff;
+  font-family: Inter, "Inter Variable", Cantarell, sans-serif;
+}
+
+/* Reposo */
+.encaje-wrap { padding: 0 6px; }
+.encaje-dots { spacing: 6px; }
+.encaje-dot { width: 6px; height: 6px; border-radius: 99px; background-color: #2dd4bf; }
+.encaje-dot.wifi { background-color: rgba(45, 212, 191, 0.55); }
+.encaje-dot.none { background-color: #4a4a4a; }
+
+/* Aviso */
+.encaje-toast { spacing: 8px; padding: 0 12px 0 10px; }
+.encaje-toast-icon { icon-size: 14px; color: #ffffff; }
+.encaje-toast-icon.accent { color: #2dd4bf; }
+.encaje-toast-title { font-size: 9.5pt; font-weight: 600; color: #ffffff; }
+.encaje-toast-sub { font-size: 9pt; color: #c9c8c5; }

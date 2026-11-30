@@ -12,7 +12,12 @@ use std::sync::OnceLock;
 const NOT_LAN: [&str; 9] = ["lo", "docker", "br-", "veth", "virbr", "vmnet", "tun", "wg", "CloudflareWARP"];
 
 fn is_lan(interface: &str, ip: Ipv4Addr) -> bool {
-    ip.is_private() && !NOT_LAN.iter().any(|p| interface.starts_with(p))
+    ip.is_private() && is_lan_interface(interface)
+}
+
+/// ¿Es una interfaz que puede llevar a la tablet (no docker, VPN, VM…)?
+pub fn is_lan_interface(interface: &str) -> bool {
+    !NOT_LAN.iter().any(|p| interface.starts_with(p))
 }
 
 /// Direcciones IPv4 de la red local de este equipo.

@@ -1,0 +1,8 @@
+{
+  "uuid": "encaje-notch@sthifen.github.io",
+  "name": "Encaje (notch)",
+  "description": "El notch de Encaje: tus celulares y tablets, sus avisos y sus apps, arriba al centro.",
+  "shell-version": ["47", "48", "49", "50", "51"],
+  "url": "https://github.com/sthifen/encaje",
+  "version-name": "0.13.0"
+}
