@@ -77,20 +77,52 @@ impl EncoderSettings {
 /// configurado). Por USB 1.1 o WiFi saturado baja solo, en vez de acumular
 /// segundos de retraso en los búferes.
 pub struct BitrateControl {
-    max_kbps: u32,
+    /// Máximo actual: fijo con --bitrate; si no, según resolución y fps.
+    max_kbps: std::sync::atomic::AtomicU32,
+    fixed: bool,
     caps: Mutex<HashMap<u64, u32>>,
     next_id: AtomicU64,
 }
 
 pub const MIN_KBPS: u32 = 800;
 
+/// Bits por píxel y frame del máximo automático. 0,15 da ≈11 Mbit/s a
+/// 1400x876 y 60 fps (lo que se veía bien) y lo duplica a 120 fps: a bitrate
+/// fijo, más fps = menos bits por frame y al mover una ventana rápido la
+/// imagen se deshace.
+const AUTO_BPP: f64 = 0.15;
+const AUTO_MIN_KBPS: u32 = 8_000;
+const AUTO_MAX_KBPS: u32 = 40_000;
+
+pub fn auto_kbps(width: u32, height: u32, fps: u32) -> u32 {
+    let kbps = width as f64 * height as f64 * fps as f64 * AUTO_BPP / 1000.0;
+    (kbps as u32).clamp(AUTO_MIN_KBPS, AUTO_MAX_KBPS)
+}
+
 impl BitrateControl {
-    pub fn new(max_kbps: u32) -> Arc<Self> {
-        Arc::new(Self { max_kbps, caps: Mutex::default(), next_id: AtomicU64::new(0) })
+    /// `max_kbps`: `Some` = fijo (--bitrate); `None` = automático.
+    pub fn new(max_kbps: Option<u32>) -> Arc<Self> {
+        Arc::new(Self {
+            max_kbps: std::sync::atomic::AtomicU32::new(max_kbps.unwrap_or(12_000)),
+            fixed: max_kbps.is_some(),
+            caps: Mutex::default(),
+            next_id: AtomicU64::new(0),
+        })
     }
 
     pub fn max_kbps(&self) -> u32 {
-        self.max_kbps
+        self.max_kbps.load(Ordering::Relaxed)
+    }
+
+    /// Recalcula el máximo automático al cambiar resolución o fps.
+    fn follow(&self, width: u32, height: u32, fps: u32) {
+        if self.fixed {
+            return;
+        }
+        let kbps = auto_kbps(width, height, fps);
+        if self.max_kbps.swap(kbps, Ordering::Relaxed) != kbps {
+            tracing::info!("bitrate máximo {kbps} kbit/s ({width}x{height} a {fps} fps)");
+        }
     }
 
     /// Registra un visor; al soltar el [`ClientRate`] deja de contar.
@@ -101,7 +133,8 @@ impl BitrateControl {
 
     fn target_kbps(&self) -> u32 {
         let caps = self.caps.lock().unwrap();
-        caps.values().copied().min().unwrap_or(self.max_kbps).clamp(MIN_KBPS, self.max_kbps)
+        let max = self.max_kbps();
+        caps.values().copied().min().unwrap_or(max).clamp(MIN_KBPS, max)
     }
 }
 
@@ -111,6 +144,10 @@ pub struct ClientRate {
 }
 
 impl ClientRate {
+    pub fn max_kbps(&self) -> u32 {
+        self.ctl.max_kbps()
+    }
+
     pub fn set(&self, kbps: u32) {
         self.ctl.caps.lock().unwrap().insert(self.id, kbps);
     }
@@ -586,6 +623,8 @@ fn run(
 
         if !backend.as_ref().is_some_and(|b| b.matches(frame, fps)) {
             drop(backend.take()); // liberar la GPU antes de crear otro
+            settings.rate.follow(frame.width as u32, frame.height as u32, fps);
+            settings.bitrate_kbps = settings.rate.target_kbps();
             backend = Some(create_backend(&settings, frame, &out)?);
             keyreq.request();
         }

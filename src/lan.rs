@@ -139,6 +139,78 @@ pub fn server_id() -> String {
     .clone()
 }
 
+/// Lo que pregunta la tablet por broadcast UDP al puerto de Encaje.
+pub const BEACON_ASK: &[u8] = b"ENCAJE?";
+
+/// Contesta a las tablets que buscan este PC por broadcast UDP (mismo número
+/// de puerto que el visor). Sirve en redes grandes (universidad, oficina:
+/// /16–/20), donde probar equipo por equipo no acaba nunca, y cuando el PC
+/// cambió de IP. Si el puerto UDP está ocupado o la red filtra broadcast, la
+/// tablet sigue con la búsqueda TCP de siempre.
+pub fn spawn_beacon(port: u16) {
+    let Ok(socket) = std::net::UdpSocket::bind(("0.0.0.0", port)) else {
+        tracing::debug!("sin respuesta por broadcast: el puerto UDP {port} está ocupado");
+        return;
+    };
+    serve_beacon(socket, port);
+}
+
+fn serve_beacon(socket: std::net::UdpSocket, port: u16) {
+    std::thread::Builder::new()
+        .name("encaje-beacon".into())
+        .spawn(move || {
+            // La respuesta es siempre la misma: se arma una vez.
+            let reply = serde_json::json!({ "encaje": 1, "id": server_id(), "name": hostname(), "port": port }).to_string();
+            let mut limit = ReplyLimit::new(BEACON_RATE);
+            let mut buf = [0u8; 64];
+            loop {
+                let (n, from) = match socket.recv_from(&mut buf) {
+                    Ok(r) => r,
+                    // Un error que se repite no debe dejar el hilo girando.
+                    Err(_) => {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        continue;
+                    }
+                };
+                if !buf[..n].starts_with(BEACON_ASK) || !limit.allow(std::time::Instant::now()) {
+                    continue;
+                }
+                let _ = socket.send_to(reply.as_bytes(), from);
+            }
+        })
+        .ok();
+}
+
+/// Respuestas por segundo, como mucho. Una tablet pregunta un par de veces
+/// al buscar; sin tope, una inundación de preguntas (con remitente falso)
+/// haría del PC un rebote que multiplica el tráfico contra otro equipo.
+const BEACON_RATE: u32 = 50;
+
+/// Cubeta de fichas: `rate` por segundo, con ráfagas de hasta `rate`.
+struct ReplyLimit {
+    rate: f64,
+    tokens: f64,
+    at: std::time::Instant,
+}
+
+impl ReplyLimit {
+    fn new(rate: u32) -> Self {
+        Self { rate: f64::from(rate), tokens: f64::from(rate), at: std::time::Instant::now() }
+    }
+
+    fn allow(&mut self, now: std::time::Instant) -> bool {
+        let dt = now.saturating_duration_since(self.at).as_secs_f64();
+        self.at = now;
+        self.tokens = (self.tokens + dt * self.rate).min(self.rate);
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,6 +231,62 @@ mod tests {
             CloudflareWARP\t00000000\t020010AC\t0003\t0\t0\t0\t00000000\n\
             wlp4s0\t00000000\t0100A8C0\t0003\t0\t0\t600\t00000000\n";
         assert_eq!(default_gateway(routes), Some(Ipv4Addr::new(192, 168, 0, 1)));
+    }
+
+    #[test]
+    fn answers_the_beacon() {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = socket.local_addr().unwrap().port();
+        serve_beacon(socket, port);
+        let ask = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        ask.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+        ask.send_to(BEACON_ASK, ("127.0.0.1", port)).unwrap();
+        let mut buf = [0u8; 512];
+        let (n, _) = ask.recv_from(&mut buf).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&buf[..n]).unwrap();
+        assert_eq!(v["id"].as_str(), Some(server_id().as_str()));
+        assert_eq!(v["port"].as_u64(), Some(u64::from(port)));
+    }
+
+    #[test]
+    fn the_beacon_survives_a_flood_and_caps_its_replies() {
+        let socket = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        serve_beacon(socket, port);
+        let ask = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        ask.set_read_timeout(Some(std::time::Duration::from_millis(300))).unwrap();
+        // 20 000 paquetes: basura, demasiado largos y preguntas de verdad.
+        let big = [b'x'; 1400];
+        for i in 0..20_000u32 {
+            let pkt: &[u8] = match i % 3 {
+                0 => b"basura",
+                1 => &big,
+                _ => BEACON_ASK,
+            };
+            let _ = ask.send_to(pkt, ("127.0.0.1", port));
+        }
+        let mut buf = [0u8; 512];
+        let mut replies = 0;
+        while ask.recv_from(&mut buf).is_ok() {
+            replies += 1;
+        }
+        // ~6 600 preguntas en un instante: solo la ráfaga permitida.
+        assert!(replies > 0 && replies <= BEACON_RATE as usize + 5, "respondió {replies}");
+        // Pasada la inundación, vuelve a contestar enseguida.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        ask.send_to(BEACON_ASK, ("127.0.0.1", port)).unwrap();
+        let (n, _) = ask.recv_from(&mut buf).expect("sigue vivo");
+        let v: serde_json::Value = serde_json::from_slice(&buf[..n]).unwrap();
+        assert_eq!(v["port"].as_u64(), Some(u64::from(port)));
+    }
+
+    #[test]
+    fn reply_limit_refills_over_time() {
+        let t0 = std::time::Instant::now();
+        let mut l = ReplyLimit::new(10);
+        assert_eq!((0..30).filter(|_| l.allow(t0)).count(), 10);
+        assert!(l.allow(t0 + std::time::Duration::from_millis(150)));
+        assert_eq!((0..30).filter(|_| l.allow(t0 + std::time::Duration::from_secs(5))).count(), 10);
     }
 
     #[test]

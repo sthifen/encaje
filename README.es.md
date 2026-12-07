@@ -36,6 +36,26 @@
   <a href="https://github.com/sthifen/encaje/releases/latest">Todas las descargas</a>
 </p>
 
+## Qué hace
+
+- **Segundo monitor:** la tablet se vuelve una pantalla más. Arrastra ventanas y úsala con el dedo.
+- **Hasta 120 fps** a la resolución nativa de la tablet, que se adapta sola (también al girarla).
+- **USB o WiFi:** por USB con `adb reverse` y poca latencia; por WiFi con WebRTC o cualquier navegador.
+- **Modo ratón y teclado:** la tablet sigue en Android y el ratón y el teclado del PC pasan a ella, como Barrier o Deskflow. Copiar y pegar funciona en los dos sentidos.
+- **Codificación por hardware** con NVENC (NVIDIA) o VA-API (Intel/AMD); si no, la CPU.
+
+### Nuevo en 0.13: el celular y la tablet, dentro del escritorio
+
+- **El borde:** una montañita arriba al centro de la pantalla. Deja el ratón encima y se despliega un panel estilo Mac con todo lo de Encaje: cambiar entre *Monitor* y *Controlar* (ratón y teclado) sin crear otra pantalla, abrir apps del celular, encender cámara, micrófono o parlante, ver el QR de conexión y los ajustes. Se esconde en apps a pantalla completa. También se abre con **Ctrl+Alt+E**.
+- **Apps del celular en ventanas del PC:** `encaje --app <paquete>` muestra una sola app de Android en su propia ventana; `--integrar` agrega las apps del celular al menú del PC.
+- **La cámara del celular como webcam** (`--camara`, `--frontal`), con `v4l2loopback` («Cámara de Encaje» en cualquier app de videollamadas).
+- **Micrófono y parlante de la tablet** (`--microfono`, `--parlante`): quedan como entrada y salida de audio del PC mientras están encendidos.
+- **Avisos y llamadas del celular** en el PC, en el borde; al tocarlos se abre la app del PC que corresponde (WhatsApp → ZapZap, Discord → Vesktop…) o la del celular.
+- **Sin cable:** basta enchufar el celular una vez; Encaje lo mantiene por WiFi (`adb tcpip`) y lo vuelve a encontrar si cambia de IP.
+- **WiFi más fluido:** bitrate automático según resolución y fps (8–40 Mbit/s), control de congestión que mide la cola, latido que suelta conexiones muertas y WiFi de baja latencia en el visor nativo.
+- **KDE Plasma 6.8:** el cursor ahora se ve en la tablet, el toque mueve el puntero y las pantallas se reacomodan solas cuando crece el monitor de la tablet.
+- **Primeros pasos** (`--primeros-pasos`): atajo, tablet y app, marcados solos; la app se instala sola por `adb` si falta.
+
 ## Cómo funciona
 
 ```
@@ -80,10 +100,12 @@ Descarga de la [última release](../../releases/latest):
   `./install.sh --uninstall` lo quita).
 - **`encaje.apk`**: la app del móvil.
 
-Al abrirlo desde el menú aparece una ventana para elegir el modo: la
-tablet como segundo monitor o con el ratón y el teclado del PC. Al cerrarla
-se apaga. La primera vez, una guía explica cómo activar la depuración USB y
-avanza sola al detectar la tablet (el botón **?** la vuelve a abrir). Desde una terminal (`encaje-launch`) arranca el servidor
+Al abrirlo desde el menú arranca **el borde** (la montañita arriba al
+centro) y se despliega; desde ahí eliges *Monitor* o *Controlar* y todo lo
+demás. La primera vez, la ventana de *primeros pasos* configura el atajo
+(Ctrl+Alt+E), detecta la tablet e instala la app, y el borde queda para
+abrirse con la sesión (se quita en sus ajustes). La ventana vieja de modos
+sigue con `encaje --gui`. Desde una terminal (`encaje-launch`) arranca el servidor
 directamente, con su registro a la vista. Opciones por defecto (ver
 [Opciones](#opciones)) en `~/.config/encaje.conf`, por ejemplo:
 
@@ -260,11 +282,18 @@ guarda en cada dispositivo. Si se conectan varios a la vez, manda el último.
 | `--width`, `--height` | automática | Fija la resolución e ignora la de los visores. |
 | `--fps` | automática | Fija los fotogramas por segundo. Sin ella se usa la frecuencia de la pantalla del visor (60, 90, 120 Hz…), y baja sola si su decodificador no da abasto. |
 | `--max-fps` | 120 | Máximo cuando la frecuencia es automática. |
-| `--bitrate` | 12000 | kbit/s. |
+| `--bitrate` | automático | Máximo en kbit/s. Sin él se calcula según resolución y fps (8–40 Mbit/s) y baja solo si la red no da. |
 | `--encoder` | `auto` | `nvenc`, `vaapi`, `openh264`. `auto` prueba el hardware y usa la CPU si falla. |
 | `--port` | 8787 | Puerto HTTP. |
 | `--no-usb` | | No ejecutar `adb reverse`. |
 | `--input-only` | | Sólo ratón y teclado; ver [arriba](#sólo-ratón-y-teclado---input-only). |
+| `--modo control` | | Arranca el servidor en *Controlar* (ratón y teclado); SIGUSR1/SIGUSR2 cambian de modo en caliente. |
+| `--borde` | | El borde; `--abrir` lo despliega (o el que ya está abierto). |
+| `--app <paquete>`, `--apps` | | Abre una app del celular en una ventana del PC / lista las apps. |
+| `--integrar`, `--desintegrar` | | Agrega o quita las apps del celular en el menú del PC. |
+| `--camara [--frontal]` | | Cámara del celular como webcam; `--preparar-camara` crea `/dev/video10` (necesita `v4l2loopback`). |
+| `--microfono`, `--parlante` | | Micrófono y parlante de la tablet como aparatos de audio del PC. |
+| `--primeros-pasos` | | Ventana de primeros pasos. |
 | `--diagnostico` | | Informe para reportar un fallo; ver [arriba](#si-algo-falla-informe-de-error). |
 
 `RUST_LOG=debug` muestra más detalle. Cada 5 s se registran los fps de
@@ -349,6 +378,13 @@ packaging/compat/build.sh && tests/distros/run.sh 30
 | `src/input_only.rs` | Modo `--input-only`: servidor en la tablet y posición del puntero. |
 | `src/grab_window.rs` | Ventana invisible sobre el monitor virtual que recoge ratón y teclado. |
 | `src/clipboard.rs` | Portapapeles del PC (X11 + XFixes) para el modo `--input-only`. |
+| `src/notch.rs`, `src/borde_estilo.rs` | El borde (egui sobre X11). |
+| `src/mode.rs` | Cambio en caliente entre Monitor y Controlar. |
+| `src/app_window.rs`, `src/integrate.rs`, `src/pc_apps.rs` | Apps del celular en ventanas y en el menú del PC. |
+| `src/webcam.rs`, `src/audio.rs`, `src/media_link.rs` | Cámara, micrófono y parlante. |
+| `src/phone_notes.rs` | Avisos del celular. |
+| `src/wireless.rs` | Mantiene los celulares por WiFi después del cable. |
+| `src/setup.rs`, `src/shortcut.rs` | Primeros pasos y el atajo global (portal). |
 | `android/server/` | Servidor UHID y de portapapeles para la tablet; `android/build-apk.sh` genera `input-server.jar`. |
 | `web/index.html` | Visor (incrustado en el binario). |
 | `android/` | App: lanzador USB/WiFi, visor nativo (MediaCodec) y visor web (WebView). Se compila sin Gradle. |
@@ -357,12 +393,15 @@ packaging/compat/build.sh && tests/distros/run.sh 30
 
 - Sólo GNOME, KDE Plasma y Niri sobre Wayland. Para Hyprland/Sway (wlroots) o
   X11 (Cinnamon, XFCE) haría falta otro backend en `src/backend/`.
-- KDE: probado con un KWin 6.7 de prueba (sin pantalla), aún no en una
-  sesión de Plasma con la tablet.
+- KDE: probado en Plasma 6.8. KWin no cambia el tamaño del stream al
+  cambiar el modo del monitor, así que tras un cambio de resolución la
+  imagen puede verse estirada hasta reconectar.
+- El borde se dibuja por X11 (XWayland) y se probó sobre todo en GNOME.
+  Cámara, micrófono y parlante sólo se probaron en el PC del autor.
 - Niri: necesita un conector HDMI/DP libre en la GPU y la regla udev de
   arriba; el monitor virtual va a 60 Hz y el teclado se traduce con la
   distribución de EE. UU./España.
-- Sin audio.
+- El audio es el micrófono y el parlante de la tablet; el sonido del PC no se manda al monitor.
 - WebRTC no reacciona a los PLI del navegador; se recupera con el IDR
   periódico (cada 2 s).
 

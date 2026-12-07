@@ -91,7 +91,7 @@ pub fn icons(serial: &str) -> Option<std::path::PathBuf> {
         .map(std::path::PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))?
         .join("encaje/iconos")
-        .join(serial.replace(['/', ':'], "_"));
+        .join(crate::wireless::usb_of(serial).replace(['/', ':'], "_"));
     let fresh = std::fs::metadata(cache.join(".listo"))
         .and_then(|m| m.modified())
         .is_ok_and(|t| t.elapsed().unwrap_or_default() < Duration::from_secs(24 * 3600));
@@ -124,18 +124,23 @@ pub fn print_status() -> Result<()> {
 
 /// Lo de `--estado`, sin imprimir (lo usa también la ventana del notch).
 pub fn status() -> Result<Vec<serde_json::Value>> {
-    let out = Command::new("adb").args(["devices", "-l"]).output().context("adb no encontrado")?;
+    // Sin adb instalado también vale: quedan las tablets con la app abierta.
+    let out = Command::new("adb").args(["devices", "-l"]).output().map(|o| o.stdout).unwrap_or_default();
     let mut list = Vec::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines().skip(1) {
+    for line in String::from_utf8_lossy(&out).lines().skip(1) {
         let mut f = line.split_whitespace();
         let (Some(serial), Some("device")) = (f.next(), f.next()) else { continue };
         let model = f.find_map(|x| x.strip_prefix("model:")).unwrap_or(serial).replace('_', " ");
-        let info = adb(serial, &["shell", "dumpsys battery; getprop ro.build.characteristics; echo name: $(settings get global device_name)"])
+        let info = adb(serial, &["shell", "dumpsys battery; getprop ro.build.characteristics; echo name: $(settings get global device_name); echo serialno: $(getprop ro.serialno)"])
             .unwrap_or_default();
         let field = |name: &str| info.lines().find_map(|l| l.trim().strip_prefix(name).map(|v| v.trim().to_owned()));
+        let wifi = crate::wireless::is_wifi_serial(serial);
+        // El mismo aparato por cable y por WiFi a la vez: vale el cable.
+        if wifi && field("serialno:").is_some_and(|hw| usb_listed(&out, &hw)) {
+            continue;
+        }
         let level: Option<u8> = field("level:").and_then(|v| v.parse().ok());
         let charging = ["AC powered:", "USB powered:", "Wireless powered:"].iter().any(|k| field(k).as_deref() == Some("true"));
-        let wifi = serial.contains(':') || serial.contains("._adb-tls-connect");
         list.push(serde_json::json!({
             "serial": serial,
             "model": model,
@@ -147,7 +152,33 @@ pub fn status() -> Result<Vec<serde_json::Value>> {
             "via": if wifi { "wifi" } else { "usb" },
         }));
     }
+    // Las que tienen el visor abierto y no están ya por adb.
+    for e in crate::media_link::list() {
+        let by_adb = list.iter().any(|d| {
+            d["model"].as_str().is_some_and(|m| crate::media_link::same_model(m, &e.name))
+                || d["serial"].as_str().is_some_and(|s| s.split(':').next() == Some(e.ip.as_str()))
+        });
+        if by_adb || list.iter().any(|d| d["serial"].as_str() == Some(e.serial().as_str())) {
+            continue;
+        }
+        list.push(serde_json::json!({
+            "serial": e.serial(),
+            "model": e.name,
+            "name": e.name,
+            "tablet": e.tablet,
+            "battery": null,
+            "charging": false,
+            "via": "app",
+        }));
+    }
     Ok(list)
+}
+
+fn usb_listed(devices: &[u8], hw: &str) -> bool {
+    String::from_utf8_lossy(devices).lines().skip(1).any(|l| {
+        let mut f = l.split_whitespace();
+        f.next() == Some(hw) && f.next() == Some("device")
+    })
 }
 
 /// Las series de los aparatos conectados por adb.
@@ -164,6 +195,9 @@ pub fn devices() -> Result<Vec<String>> {
 
 /// El nombre que le puso la persona al aparato (o su modelo).
 pub fn device_name(serial: &str) -> String {
+    if serial.starts_with(crate::media_link::PREFIX) {
+        return crate::media_link::find(serial).map(|e| e.name).unwrap_or_else(|| "Tablet".into());
+    }
     let name = adb(serial, &["shell", "settings get global device_name"]).unwrap_or_default().trim().to_owned();
     if !name.is_empty() && name != "null" {
         return name;
@@ -261,16 +295,23 @@ fn adb(serial: &str, args: &[&str]) -> Result<String> {
 /// El primer celular o tablet conectado por adb (o `ANDROID_SERIAL`).
 pub fn device() -> Result<String> {
     if let Ok(s) = std::env::var("ANDROID_SERIAL") {
-        return Ok(s);
+        if s.starts_with(crate::media_link::PREFIX) {
+            return Ok(s);
+        }
+        return Ok(crate::wireless::resolve(&s));
     }
-    let out = Command::new("adb").arg("devices").output().context("adb no encontrado: instala android-tools")?;
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .skip(1)
-        .filter_map(|l| l.split_once('\t'))
-        .find(|(_, state)| state.trim() == "device")
-        .map(|(s, _)| s.to_owned())
-        .context("no hay ningún celular conectado con la depuración USB activada")
+    let adb_device = Command::new("adb").arg("devices").output().ok().and_then(|out| {
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .skip(1)
+            .filter_map(|l| l.split_once('\t'))
+            .find(|(_, state)| state.trim() == "device")
+            .map(|(s, _)| s.to_owned())
+    });
+    // Sin adb: la tablet que tenga abierto el visor de Encaje.
+    adb_device
+        .or_else(|| crate::media_link::list().first().map(|e| e.serial()))
+        .context("no hay ningún celular ni tablet: abre Encaje en la tablet o conéctala por cable")
 }
 
 fn push_server(serial: &str) -> Result<()> {
@@ -284,8 +325,10 @@ fn push_server(serial: &str) -> Result<()> {
 /// El servidor corriendo en el celular y el socket hacia él.
 pub(crate) struct Session {
     serial: String,
-    child: Child,
-    port: u16,
+    /// Por adb: el servidor en el celular y el `adb forward`. Directo a la
+    /// app (`encaje:…`, ver `media_link.rs`): nada de eso.
+    child: Option<Child>,
+    port: Option<u16>,
     pub(crate) stream: TcpStream,
 }
 
@@ -299,6 +342,9 @@ impl Session {
     /// Sube el jar, lanza `CLASS SOCKET ARGS` en el celular, espera «listo»
     /// y se conecta a su socket con `adb forward`.
     pub(crate) fn launch(serial: &str, class: &str, socket: &str, args: &str) -> Result<Self> {
+        if serial.starts_with(crate::media_link::PREFIX) {
+            return Self::direct(serial, class, args);
+        }
         push_server(serial)?;
         let cmd = format!("CLASSPATH={} app_process / {class} {socket} {args}", crate::input_only::REMOTE_JAR);
         let mut child = Command::new("adb")
@@ -328,7 +374,21 @@ impl Session {
             .context("adb forward no dio un puerto")?;
         let stream = TcpStream::connect(("127.0.0.1", port)).context("no se pudo conectar con el celular")?;
         let _ = stream.set_nodelay(true);
-        Ok(Self { serial: serial.to_owned(), child, port, stream })
+        Ok(Self { serial: serial.to_owned(), child: Some(child), port: Some(port), stream })
+    }
+
+    /// Sin adb: se le pide a la app de Encaje de la tablet, que habla el
+    /// mismo protocolo que los servidores que se lanzan por adb.
+    fn direct(serial: &str, class: &str, args: &str) -> Result<Self> {
+        let what = match class {
+            "dev.encaje.CameraServer" => "camera",
+            "dev.encaje.AudioServer" => "audio",
+            _ => bail!("las apps del celular en ventanas necesitan el cable o adb por WiFi"),
+        };
+        let entry = crate::media_link::find(serial)
+            .with_context(|| "la tablet ya no tiene Encaje abierto (abre el visor en ella)".to_string())?;
+        let stream = crate::media_link::connect(&entry, &format!("{what} {args}"))?;
+        Ok(Self { serial: serial.to_owned(), child: None, port: None, stream })
     }
 }
 
@@ -336,9 +396,13 @@ impl Drop for Session {
     fn drop(&mut self) {
         // Al cerrar el socket el servidor suelta la pantalla virtual y sale.
         let _ = self.stream.shutdown(std::net::Shutdown::Both);
-        let _ = adb(&self.serial, &["forward", "--remove", &format!("tcp:{}", self.port)]);
-        std::thread::sleep(Duration::from_millis(200));
-        let _ = self.child.kill();
+        if let Some(port) = self.port {
+            let _ = adb(&self.serial, &["forward", "--remove", &format!("tcp:{port}")]);
+        }
+        if let Some(child) = self.child.as_mut() {
+            std::thread::sleep(Duration::from_millis(200));
+            let _ = child.kill();
+        }
     }
 }
 

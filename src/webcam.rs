@@ -241,13 +241,20 @@ pub(crate) fn ctrlc_like(f: impl FnOnce() + Send + 'static) -> Result<()> {
     Ok(())
 }
 
-/// Cómo instalar v4l2loopback en esta distro.
-pub fn install_hint() -> String {
+/// Familia de la distro según /etc/os-release: fedora, debian, arch o suse.
+pub fn distro_family() -> Option<&'static str> {
     let os = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
     let like = |k: &str| os.lines().any(|l| (l.starts_with("ID=") || l.starts_with("ID_LIKE=")) && l.contains(k));
+    ["fedora", "debian", "ubuntu", "arch", "suse"].into_iter().find(|k| like(k)).map(|k| if k == "ubuntu" { "debian" } else { k })
+}
+
+/// Cómo instalar v4l2loopback en esta distro.
+pub fn install_hint() -> String {
+    let fam = distro_family();
+    let like = |k: &str| fam == Some(k);
     if like("fedora") {
         "sudo dnf install v4l2loopback akmod-v4l2loopback (de RPM Fusion)".into()
-    } else if like("debian") || like("ubuntu") {
+    } else if like("debian") {
         "sudo apt install v4l2loopback-dkms".into()
     } else if like("arch") {
         "sudo pacman -S v4l2loopback-dkms".into()

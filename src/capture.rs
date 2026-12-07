@@ -17,6 +17,162 @@ use pw::spa;
 use pw::spa::param::video::VideoFormat;
 use pw::spa::pod::Pod;
 
+/// El compositor manda el cursor aparte (metadatos de PipeWire) y la captura
+/// lo dibuja en cada frame. Lo activa el backend de KDE: KWin 6.8 no incrusta
+/// el cursor en el stream de un monitor virtual aunque se le pida.
+static CURSOR_META: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn draw_cursor_from_metadata() {
+    CURSOR_META.store(true, Ordering::Relaxed);
+}
+
+/// Tamaño lógico del monitor (ancho << 32 | alto). KWin da la posición del
+/// cursor en esas coordenadas aunque el frame tenga otro tamaño (no cambia
+/// el del stream al cambiar el modo del monitor: lo escala).
+static CURSOR_SPACE: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_cursor_space(w: u32, h: u32) {
+    CURSOR_SPACE.store((w as u64) << 32 | h as u64, Ordering::Relaxed);
+}
+
+/// `spa_meta_cursor`, para leerlo con `Buffer::find_meta`.
+#[repr(transparent)]
+struct MetaCursor(spa::sys::spa_meta_cursor);
+
+impl spa::buffer::meta::Metadata for MetaCursor {
+    const META_TYPE: u32 = spa::sys::SPA_META_Cursor;
+}
+
+/// Lo que se sabe del cursor: su imagen (RGBA) se manda sólo cuando cambia.
+#[derive(Default)]
+struct CursorState {
+    /// Posición en el frame (ya restado el punto activo), si está en este monitor.
+    at: Option<(i32, i32)>,
+    hotspot: (i32, i32),
+    /// Ancho, alto y píxeles RGBA sin premultiplicar.
+    image: Option<(usize, usize, Vec<u8>)>,
+    /// Último frame sin cursor, para redibujar cuando sólo se mueve el cursor.
+    last: Option<(usize, usize, PixelOrder, Bytes)>,
+}
+
+/// Bytes que KWin reserva para el cursor (hasta 256×256 RGBA).
+const CURSOR_META_SIZE: i32 =
+    (std::mem::size_of::<spa::sys::spa_meta_cursor>() + std::mem::size_of::<spa::sys::spa_meta_bitmap>() + 256 * 256 * 4) as i32;
+
+fn cursor_meta_param() -> Option<Vec<u8>> {
+    use pw::spa::pod::{Object, Property, PropertyFlags, Value};
+    let obj = Object {
+        type_: spa::sys::SPA_TYPE_OBJECT_ParamMeta,
+        id: spa::sys::SPA_PARAM_Meta,
+        properties: vec![
+            Property { key: spa::sys::SPA_PARAM_META_type, flags: PropertyFlags::empty(), value: Value::Id(spa::utils::Id(spa::sys::SPA_META_Cursor)) },
+            Property { key: spa::sys::SPA_PARAM_META_size, flags: PropertyFlags::empty(), value: Value::Int(CURSOR_META_SIZE) },
+        ],
+    };
+    pw::spa::pod::serialize::PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &Value::Object(obj))
+        .ok()
+        .map(|(c, _)| c.into_inner())
+}
+
+impl CursorState {
+    /// Lee los metadatos del búfer. Devuelve si algo cambió.
+    fn update(&mut self, meta: &MetaCursor) -> bool {
+        let m = &meta.0;
+        if m.id == 0 {
+            return self.at.take().is_some();
+        }
+        let before = (self.at, self.hotspot);
+        self.hotspot = (m.hotspot.x, m.hotspot.y);
+        self.at = Some((m.position.x - m.hotspot.x, m.position.y - m.hotspot.y));
+        let mut changed = before != (self.at, self.hotspot);
+        if changed && std::env::var_os("ENCAJE_DEBUG_CURSOR").is_some() {
+            tracing::info!("cursor: pos {:?} hotspot {:?} bitmap_offset {}", (m.position.x, m.position.y), self.hotspot, m.bitmap_offset);
+        }
+        let cursor_size = std::mem::size_of::<spa::sys::spa_meta_cursor>() as u32;
+        if m.bitmap_offset >= cursor_size {
+            // SAFETY: KWin escribe el bitmap dentro del bloque de metadatos que
+            // reservamos (CURSOR_META_SIZE), a `bitmap_offset` del cursor.
+            unsafe {
+                let base = (m as *const spa::sys::spa_meta_cursor).cast::<u8>();
+                let bmp = &*(base.add(m.bitmap_offset as usize).cast::<spa::sys::spa_meta_bitmap>());
+                let (w, h) = (bmp.size.width as usize, bmp.size.height as usize);
+                let bmp_size = std::mem::size_of::<spa::sys::spa_meta_bitmap>() as u32;
+                let rgba = bmp.format == spa::sys::SPA_VIDEO_FORMAT_RGBA;
+                let bgra = bmp.format == spa::sys::SPA_VIDEO_FORMAT_BGRA;
+                let stride = bmp.stride.max(0) as usize;
+                if (rgba || bgra) && bmp.offset >= bmp_size && w > 0 && h > 0 && w <= 256 && h <= 256 && stride >= w * 4
+                    && m.bitmap_offset as usize + bmp.offset as usize + stride * h <= CURSOR_META_SIZE as usize
+                {
+                    let px = (bmp as *const spa::sys::spa_meta_bitmap).cast::<u8>().add(bmp.offset as usize);
+                    let mut out = Vec::with_capacity(w * h * 4);
+                    for y in 0..h {
+                        let row = std::slice::from_raw_parts(px.add(y * stride), w * 4);
+                        if bgra {
+                            for p in row.chunks_exact(4) {
+                                out.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
+                            }
+                        } else {
+                            out.extend_from_slice(row);
+                        }
+                    }
+                    self.image = Some((w, h, out));
+                    changed = true;
+                } else if bmp.format != 0 && bmp.offset == 0 {
+                    // Cursor invisible (p. ej. una app lo escondió).
+                    self.image = None;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// El frame con el cursor encima (copia), o el mismo si no hay cursor.
+    fn compose(&self, w: usize, h: usize, order: PixelOrder, data: &Bytes) -> Bytes {
+        let (Some((px, py)), Some((iw, ih, img))) = (self.at, self.image.as_ref()) else { return data.clone() };
+        let space = CURSOR_SPACE.load(Ordering::Relaxed);
+        let (sw, sh) = ((space >> 32) as i64, (space & 0xffff_ffff) as i64);
+        let (cx, cy) = if sw > 0 && sh > 0 {
+            let (hx, hy) = (self.hotspot.0 as i64, self.hotspot.1 as i64);
+            (
+                (((px as i64 + hx) * w as i64 / sw) - hx) as i32,
+                (((py as i64 + hy) * h as i64 / sh) - hy) as i32,
+            )
+        } else {
+            (px, py)
+        };
+        if cx >= w as i32 || cy >= h as i32 || cx + *iw as i32 <= 0 || cy + *ih as i32 <= 0 {
+            return data.clone();
+        }
+        let mut out = data.to_vec();
+        let (ri, gi, bi) = order.rgb_indices();
+        for y in 0..*ih {
+            let fy = cy + y as i32;
+            if fy < 0 || fy >= h as i32 {
+                continue;
+            }
+            for x in 0..*iw {
+                let fx = cx + x as i32;
+                if fx < 0 || fx >= w as i32 {
+                    continue;
+                }
+                let s = &img[(y * iw + x) * 4..(y * iw + x) * 4 + 4];
+                let a = s[3] as u32;
+                if a == 0 {
+                    continue;
+                }
+                let d = (fy as usize * w + fx as usize) * 4;
+                // KWin pinta el bitmap con QPainter sobre RGBA8888 (no premultiplicado).
+                for (c, i) in [(s[0], ri), (s[1], gi), (s[2], bi)] {
+                    let dst = out[d + i] as u32;
+                    out[d + i] = ((c as u32 * a + dst * (255 - a)) / 255) as u8;
+                }
+            }
+        }
+        out.into()
+    }
+}
+
 /// Frames recibidos de PipeWire (para estadísticas).
 pub static CAPTURED: AtomicU64 = AtomicU64::new(0);
 /// De ese tiempo, lo que se esperó a que el compositor terminara de dibujar
@@ -175,6 +331,7 @@ struct StreamState {
     dmabufs: DmaBufMaps,
     /// Frames seguidos en que no se pudo mapear el DMA-BUF.
     map_failures: u32,
+    cursor: CursorState,
 }
 
 /// Fallos seguidos de mmap tolerados antes de renunciar al DMA-BUF. Un EAGAIN
@@ -337,7 +494,7 @@ fn run(
         follow,
         dmabuf: std::cell::Cell::new(std::env::var_os("ENCAJE_SHM").is_none()),
     });
-    let state = StreamState { format: Default::default(), slot, geometry, dmabufs: DmaBufMaps::default(), map_failures: 0 };
+    let state = StreamState { format: Default::default(), slot, geometry, dmabufs: DmaBufMaps::default(), map_failures: 0, cursor: CursorState::default() };
     let neg_process = neg.clone();
 
     // Si Mutter cierra la sesión el flujo se desconecta: terminar el hilo.
@@ -350,12 +507,20 @@ fn run(
                 quit.quit();
             }
         })
-        .param_changed(|_, state, id, param| {
+        .param_changed(|stream, state, id, param| {
             let Some(param) = param else { return };
             if id != pw::spa::param::ParamType::Format.as_raw() {
                 return;
             }
             state.dmabufs.clear();
+            if CURSOR_META.load(Ordering::Relaxed)
+                && let Some(meta) = cursor_meta_param()
+                && let Some(pod) = Pod::from_bytes(&meta)
+            {
+                if let Err(e) = stream.update_params(&mut [pod]) {
+                    tracing::warn!("no se pudo pedir el cursor como metadatos: {e}");
+                }
+            }
             if state.format.parse(param).is_ok() {
                 let s = state.format.size();
                 state.geometry.set(s.width, s.height);
@@ -371,16 +536,23 @@ fn run(
         })
         .process(move |stream, state| {
             let Some(mut buffer) = stream.dequeue_buffer() else { return };
+            let cursor_moved = buffer.find_meta::<MetaCursor>().is_some_and(|m| state.cursor.update(m));
             let datas = buffer.datas_mut();
             let Some(d) = datas.first_mut() else { return };
-            let (offset, size, stride) = {
+            let (offset, size, stride, corrupted) = {
                 let c = d.chunk();
-                (c.offset() as usize, c.size() as usize, c.stride())
+                (c.offset() as usize, c.size() as usize, c.stride(), (c.as_raw().flags as u32) & spa::sys::SPA_CHUNK_FLAG_CORRUPTED != 0)
             };
             static LOGGED: std::sync::Once = std::sync::Once::new();
             LOGGED.call_once(|| tracing::info!("búferes de captura: {:?} (tamaño {} B)", d.type_(), size));
-            if size == 0 {
-                return; // búfer sin contenido (frame no modificado / sólo metadatos)
+            if size == 0 || corrupted {
+                // Sin imagen nueva: sólo se movió el cursor (o nada). Se
+                // redibuja el último frame con el cursor en su nuevo lugar.
+                if cursor_moved && let Some((w, h, order, data)) = &state.cursor.last {
+                    let data = state.cursor.compose(*w, *h, *order, data);
+                    state.slot.put(RawFrame { width: *w, height: *h, order: *order, data, captured: Instant::now() });
+                }
+                return;
             }
             let dmabuf = (d.type_() == spa::buffer::DataType::DmaBuf).then(|| d.fd() as i32);
             let maxsize = d.as_raw().maxsize as usize;
@@ -442,6 +614,13 @@ fn run(
             }
             CAPTURED.fetch_add(1, Ordering::Relaxed);
             COPY_US.fetch_add(captured.elapsed().as_micros() as u64, Ordering::Relaxed);
+            let data = if CURSOR_META.load(Ordering::Relaxed) {
+                let composed = state.cursor.compose(w, h, order, &data);
+                state.cursor.last = Some((w, h, order, data));
+                composed
+            } else {
+                data
+            };
             state.slot.put(RawFrame { width: w, height: h, order, data, captured });
         })
         .register()?;

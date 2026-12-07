@@ -1,10 +1,14 @@
-// La pastilla del notch de Encaje, para GNOME Shell.
+// El borde de Encaje, para GNOME Shell.
 //
-// A propósito, esto es lo mínimo: una pastilla negra en la barra, junto al
-// reloj, con un punto por aparato, que se estira unos segundos para avisar. Nunca agarra el
-// ratón ni el teclado (nada de pushModal), así que no puede congelar el
-// escritorio. Al hacerle clic lanza `encaje --notch`, una ventana normal que
-// tiene todo lo demás: lo que cambie ahí no obliga a cerrar sesión.
+// Como las pestañas de Sync Tablet que se abren al acercar el lápiz: arriba al
+// centro, sobre la barra, hay solo una rayita casi invisible. Al dejar el
+// ratón en ella baja una franja negra sobre la barra y, pegada debajo, la
+// ventana de Encaje (`encaje --notch --hover`); al sacar el ratón se pliega.
+// GNOME dibuja la barra encima de cualquier ventana, por eso la franja la
+// dibuja esta extensión y la ventana empieza justo debajo.
+//
+// Nunca agarra el ratón ni el teclado (nada de pushModal): no puede congelar
+// el escritorio. Lo que cambie en la ventana no obliga a cerrar sesión.
 
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
@@ -18,8 +22,14 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 const POLL_SECONDS = 4;
 const TOAST_MS = 3200;
 const EASE_MS = 220;
-const IDLE = [52, 22];
-const TOAST = [300, 22];
+/** La rayita en reposo y la zona (invisible, más ancha) que la despierta. */
+const HANDLE = [56, 3];
+const ZONE_W = 200;
+/** Lo que hay que dejar el ratón en el borde para que abra (no abrir de paso). */
+const DWELL_MS = 160;
+/** Ancho de la ventana de Encaje (W_OPEN en notch.rs). */
+const OPEN_W = 480;
+const TOAST_W = 320;
 
 function encajeBinary() {
     // ~/.config/encaje/notch.json → {"encaje": "/ruta/a/encaje"} (para pruebas).
@@ -61,33 +71,45 @@ function run(args) {
     });
 }
 
-class Pill {
+class Edge {
     constructor() {
         this._devices = [];
         this._polledOnce = false;
         this._integrated = new Set();
         this._toastTimer = 0;
+        this._dwellId = 0;
+        this._child = null;
 
-        this._island = new St.Widget({
-            style_class: 'encaje-island',
-            reactive: true,
-            track_hover: true,
+        // La franja que cae sobre la barra (al abrir y en los avisos).
+        this._neck = new St.Widget({
+            style_class: 'encaje-neck',
             clip_to_allocation: true,
             layout_manager: new Clutter.BinLayout(),
-            width: IDLE[0],
-            height: IDLE[1],
+            visible: false,
+            width: HANDLE[0],
+            height: HANDLE[1],
         });
-        this._island.connect('button-release-event', () => {
-            this._openNotch();
+        // La zona del borde, con la rayita adentro.
+        this._handle = new St.Widget({style_class: 'encaje-handle none', width: HANDLE[0], height: HANDLE[1],
+            x_align: Clutter.ActorAlign.CENTER, y_align: Clutter.ActorAlign.START});
+        this._zone = new St.Widget({
+            reactive: true,
+            track_hover: true,
+            layout_manager: new Clutter.BinLayout(),
+            width: ZONE_W,
+            height: HANDLE[1],
+        });
+        this._zone.add_child(this._handle);
+        this._zone.connect('notify::hover', () => this._hovered());
+        this._zone.connect('button-release-event', () => {
+            this._open();
             return Clutter.EVENT_STOP;
         });
-        // En la barra, a la derecha del reloj: nunca tapa ventanas.
-        const center = Main.panel._centerBox;
-        const clock = Main.panel.statusArea.dateMenu?.container;
-        const at = clock ? center.get_children().indexOf(clock) + 1 : center.get_n_children();
-        this._wrap = new St.Bin({style_class: 'encaje-wrap', y_align: Clutter.ActorAlign.CENTER, child: this._island});
-        center.insert_child_at_index(this._wrap, at);
-        this._showIdle();
+        Main.layoutManager.addTopChrome(this._neck, {trackFullscreen: true});
+        Main.layoutManager.addTopChrome(this._zone, {trackFullscreen: true});
+        this._monitorsId = Main.layoutManager.connect('monitors-changed', () => this._place());
+        this._neck.connect('notify::width', () => this._place());
+        this._place();
 
         this._poll();
         this._pollId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, POLL_SECONDS, () => {
@@ -97,43 +119,88 @@ class Pill {
     }
 
     destroy() {
-        if (this._pollId)
-            GLib.source_remove(this._pollId);
-        if (this._toastTimer)
-            GLib.source_remove(this._toastTimer);
-        this._wrap.destroy();
+        for (const id of [this._pollId, this._toastTimer, this._dwellId])
+            if (id)
+                GLib.source_remove(id);
+        Main.layoutManager.disconnect(this._monitorsId);
+        this._child?.send_signal(15);
+        this._zone.destroy();
+        this._neck.destroy();
     }
 
-    /** El notch abierto es una ventana de Encaje, pegada a la pastilla. */
-    _openNotch() {
+    _place() {
+        const m = Main.layoutManager.primaryMonitor;
+        if (!m)
+            return;
+        this._zone.set_position(Math.round(m.x + (m.width - ZONE_W) / 2), m.y);
+        this._neck.set_position(Math.round(m.x + (m.width - this._neck.width) / 2), m.y);
+    }
+
+    _hovered() {
+        if (this._dwellId) {
+            GLib.source_remove(this._dwellId);
+            this._dwellId = 0;
+        }
+        if (!this._zone.hover)
+            return;
+        this._dwellId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, DWELL_MS, () => {
+            this._dwellId = 0;
+            if (this._zone.hover)
+                this._open();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    _barHeight() {
+        return Main.layoutManager.panelBox.visible ? Main.panel.height : 0;
+    }
+
+    _drop(w, h) {
+        this._handle.opacity = 0;
+        this._neck.show();
+        this._neck.ease({width: w, height: h, duration: EASE_MS, mode: Clutter.AnimationMode.EASE_OUT_QUAD});
+    }
+
+    _retract() {
+        this._neck.ease({
+            width: HANDLE[0], height: HANDLE[1], duration: EASE_MS, mode: Clutter.AnimationMode.EASE_IN_QUAD,
+            onComplete: () => {
+                if (!this._child && !this._toastTimer) {
+                    this._neck.destroy_all_children();
+                    this._neck.hide();
+                    this._handle.opacity = 255;
+                }
+            },
+        });
+    }
+
+    /** Baja la franja y abre la ventana de Encaje pegada debajo. */
+    _open() {
+        if (this._child)
+            return;
         const bin = encajeBinary();
         if (!bin)
             return;
-        // Centro de la pastilla y el borde de abajo de la barra.
-        const [px] = this._island.get_transformed_position();
-        const box = Main.layoutManager.panelBox;
-        const x = Math.round(px + this._island.width / 2);
-        const y = Math.round(box.y + box.height + 4);
-        try {
-            Gio.Subprocess.new([bin, '--notch', '--en', `${x},${y}`],
-                Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE);
-        } catch (e) {
-            console.log(`encaje-notch: ${e}`);
-        }
         if (this._toastTimer) {
             GLib.source_remove(this._toastTimer);
             this._toastTimer = 0;
         }
-        this._showIdle();
-    }
-
-    _resize(w, h) {
-        this._island.ease({width: w, height: h, duration: EASE_MS, mode: Clutter.AnimationMode.EASE_OUT_QUAD});
-    }
-
-    _setContent(actor) {
-        this._island.destroy_all_children();
-        this._island.add_child(actor);
+        this._neck.destroy_all_children();
+        const m = Main.layoutManager.primaryMonitor;
+        const h = this._barHeight();
+        this._drop(OPEN_W, h);
+        try {
+            this._child = Gio.Subprocess.new([bin, '--notch', '--hover', '--en', `${Math.round(m.x + m.width / 2)},${m.y + h}`],
+                Gio.SubprocessFlags.STDOUT_SILENCE | Gio.SubprocessFlags.STDERR_SILENCE);
+            this._child.wait_async(null, () => {
+                this._child = null;
+                this._retract();
+            });
+        } catch (e) {
+            console.log(`encaje-notch: ${e}`);
+            this._child = null;
+            this._retract();
+        }
     }
 
     async _poll() {
@@ -162,40 +229,33 @@ class Pill {
             }
         }
         this._polledOnce = true;
-        const changed = JSON.stringify(now.map(d => [d.serial, d.via])) !== JSON.stringify(this._devices.map(d => [d.serial, d.via]));
         this._devices = now;
+        // La rayita: gris sin aparatos, verde azulado con alguno.
+        this._handle.style_class = `encaje-handle ${now.length ? (now.every(d => d.via === 'wifi') ? 'wifi' : 'on') : 'none'}`;
         // Las apps de cada aparato, al menú y al dock (una vez por sesión y aparato).
         if (now.some(d => !this._integrated.has(d.serial))) {
             now.forEach(d => this._integrated.add(d.serial));
             run(['--integrar']);
         }
-        if (changed && !this._toastTimer)
-            this._showIdle();
     }
 
-    _showIdle() {
-        const dots = new St.BoxLayout({style_class: 'encaje-dots', x_align: Clutter.ActorAlign.CENTER, y_align: Clutter.ActorAlign.CENTER});
-        if (!this._devices.length)
-            dots.add_child(new St.Widget({style_class: 'encaje-dot none'}));
-        for (const d of this._devices)
-            dots.add_child(new St.Widget({style_class: `encaje-dot ${d.via === 'wifi' ? 'wifi' : ''}`}));
-        this._setContent(dots);
-        this._resize(...IDLE);
-    }
-
+    /** Un aviso: la franja baja unos segundos sobre la barra con el texto. */
     _toast(iconName, title, sub, accent = false) {
-        const row = new St.BoxLayout({style_class: 'encaje-toast', x_expand: true, y_align: Clutter.ActorAlign.CENTER});
+        if (this._child)
+            return;
+        const row = new St.BoxLayout({style_class: 'encaje-toast', x_align: Clutter.ActorAlign.CENTER, y_align: Clutter.ActorAlign.CENTER});
         row.add_child(new St.Icon({icon_name: iconName, style_class: `encaje-toast-icon${accent ? ' accent' : ''}`, y_align: Clutter.ActorAlign.CENTER}));
         row.add_child(new St.Label({text: title, style_class: 'encaje-toast-title', y_align: Clutter.ActorAlign.CENTER}));
         if (sub)
             row.add_child(new St.Label({text: sub, style_class: 'encaje-toast-sub', y_align: Clutter.ActorAlign.CENTER}));
-        this._setContent(row);
-        this._resize(...TOAST);
+        this._neck.destroy_all_children();
+        this._neck.add_child(row);
+        this._drop(TOAST_W, Math.max(this._barHeight(), 28));
         if (this._toastTimer)
             GLib.source_remove(this._toastTimer);
         this._toastTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, TOAST_MS, () => {
             this._toastTimer = 0;
-            this._showIdle();
+            this._retract();
             return GLib.SOURCE_REMOVE;
         });
     }
@@ -219,25 +279,30 @@ class Pill {
                 resolve();
             });
         });
+        Main.overview.hide();
         await wait(6000);
         await shot('1-reposo');
         this._toast('tablet-symbolic', "Steven's Tab S8+ conectado", 'Por cable', true);
         await wait(600);
         await shot('2-aviso');
+        await wait(TOAST_MS + 500);
+        this._open();
+        await wait(2500);
+        await shot('3-abierto');
         GLib.file_set_contents(`${dir}/listo`, 'ok');
     }
 }
 
 export default class EncajeNotchExtension extends Extension {
     enable() {
-        this._pill = new Pill();
+        this._edge = new Edge();
         const demo = GLib.getenv('ENCAJE_NOTCH_DEMO');
         if (demo)
-            this._pill.demo(demo).catch(e => GLib.file_set_contents(`${demo}/error`, `${e}\n${e.stack}`));
+            this._edge.demo(demo).catch(e => GLib.file_set_contents(`${demo}/error`, `${e}\n${e.stack}`));
     }
 
     disable() {
-        this._pill?.destroy();
-        this._pill = null;
+        this._edge?.destroy();
+        this._edge = null;
     }
 }

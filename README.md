@@ -45,6 +45,18 @@
 - **Hardware encoding** with NVENC (NVIDIA) or VA-API (Intel/AMD), falling back to the CPU.
 - **First-run guide** that walks you through enabling USB debugging.
 
+### New in 0.13: your phone and tablet, built into the desktop
+
+- **The edge panel:** a small bump at the top centre of the screen. Rest the mouse on it and a Mac-style panel unfolds with everything Encaje can do: switch between *Monitor* and *Control* (mouse and keyboard) without recreating the virtual display, open phone apps, turn on the camera, mic or speaker, show the connection QR and settings. It hides itself in full-screen apps. Opens with **Ctrl+Alt+E** too.
+- **Phone apps in PC windows:** `encaje --app <package>` mirrors a single Android app in its own window; `--integrar` adds your phone's apps to the PC's app menu.
+- **Phone camera as a webcam** (`--camara`, `--frontal`), through `v4l2loopback` ("Cámara de Encaje" in any video-call app).
+- **Tablet mic and speaker** (`--microfono`, `--parlante`): they show up as the PC's default audio input/output while active.
+- **Phone notifications and calls** on the PC, through the edge panel; clicking one opens the matching PC app (WhatsApp → ZapZap, Discord → Vesktop…) or the phone app.
+- **Wireless:** after plugging the phone in once, Encaje keeps it reachable over WiFi (`adb tcpip`), and finds it again if its IP changes.
+- **Smoother WiFi:** automatic bitrate based on resolution and fps (8–40 Mbit/s), congestion control that measures the queue, a heartbeat that drops dead connections, and a low-latency WiFi lock in the native viewer.
+- **KDE Plasma 6.8:** the cursor is now drawn on the tablet, touch moves the pointer, and the screens rearrange themselves when the tablet's monitor grows.
+- **First steps window** (`--primeros-pasos`): shortcut, tablet and app, ticked off automatically; the app installs itself over `adb` if missing.
+
 ## How it works
 
 ```
@@ -89,10 +101,12 @@ Download from the [latest release](../../releases/latest):
   `./install.sh --uninstall` removes it).
 - **`encaje.apk`**: the Android app.
 
-Opening it from the menu shows a window to pick the mode: the tablet as a
-second monitor, or with the PC's mouse and keyboard. Closing the window
-stops it. The first time, a guide explains how to enable USB debugging and
-moves on by itself when it detects the tablet (the **?** button reopens it).
+Opening it from the menu starts the **edge panel** (the bump at the top
+centre of the screen) and unfolds it; from there you pick *Monitor* or
+*Control* and everything else. The first time, a *first steps* window sets
+up the shortcut (Ctrl+Alt+E), detects the tablet and installs the app, and
+the panel is set to start with your session (you can turn that off in its
+settings). The old mode window is still there with `encaje --gui`.
 From a terminal (`encaje-launch`) the server starts directly, with its log
 in view. Default options (see [Options](#options)) go in
 `~/.config/encaje.conf`, for example:
@@ -276,11 +290,18 @@ resyncs.
 | `--width`, `--height` | automatic | Fixes the resolution and ignores the viewers'. |
 | `--fps` | automatic | Fixes the frames per second. Without it the viewer's display rate is used (60, 90, 120 Hz…), and it lowers itself if the decoder can't keep up. |
 | `--max-fps` | 120 | Maximum when the rate is automatic. |
-| `--bitrate` | 12000 | kbit/s. |
+| `--bitrate` | automatic | Maximum kbit/s. Without it, it's computed from the resolution and fps (8–40 Mbit/s) and lowered only if the network can't keep up. |
 | `--encoder` | `auto` | `nvenc`, `vaapi`, `openh264`. `auto` tries hardware and falls back to the CPU. |
 | `--port` | 8787 | HTTP port. |
 | `--no-usb` | | Don't run `adb reverse`. |
 | `--input-only` | | Mouse and keyboard only; see [above](#mouse-and-keyboard-only---input-only). |
+| `--modo control` | | Start the server in *Control* (mouse and keyboard) mode; SIGUSR1/SIGUSR2 switch modes live. |
+| `--borde` | | The edge panel; `--abrir` unfolds it (or the one already running). |
+| `--app <package>`, `--apps` | | Open one phone app in a PC window / list the apps. |
+| `--integrar`, `--desintegrar` | | Add or remove the phone's apps in the PC's menu. |
+| `--camara [--frontal]` | | Phone camera as a webcam; `--preparar-camara` creates `/dev/video10` (needs `v4l2loopback`). |
+| `--microfono`, `--parlante` | | Tablet mic and speaker as the PC's audio devices. |
+| `--primeros-pasos` | | First steps window. |
 | `--diagnostico` | | Bug report; see [above](#if-something-fails-bug-report). |
 
 `RUST_LOG=debug` shows more detail. Every 5 s the log records the capture
@@ -365,6 +386,13 @@ packaging/compat/build.sh && tests/distros/run.sh 30
 | `src/input_only.rs` | `--input-only` mode: tablet server and pointer position. |
 | `src/grab_window.rs` | Invisible window over the virtual monitor that captures mouse and keyboard. |
 | `src/clipboard.rs` | PC clipboard (X11 + XFixes) for `--input-only` mode. |
+| `src/notch.rs`, `src/borde_estilo.rs` | The edge panel (egui on X11). |
+| `src/mode.rs` | Live switching between Monitor and Control. |
+| `src/app_window.rs`, `src/integrate.rs`, `src/pc_apps.rs` | Phone apps in PC windows and in the menu. |
+| `src/webcam.rs`, `src/audio.rs`, `src/media_link.rs` | Camera, mic and speaker. |
+| `src/phone_notes.rs` | Phone notifications. |
+| `src/wireless.rs` | Keeps phones reachable over WiFi after the cable. |
+| `src/setup.rs`, `src/shortcut.rs` | First steps and the global shortcut (portal). |
 | `android/server/` | UHID and clipboard server for the tablet; `android/build-apk.sh` builds `input-server.jar`. |
 | `web/index.html` | Viewer (embedded in the binary). |
 | `android/` | App: USB/WiFi launcher, native viewer (MediaCodec) and web viewer (WebView). Built without Gradle. |
@@ -373,12 +401,15 @@ packaging/compat/build.sh && tests/distros/run.sh 30
 
 - Only GNOME, KDE Plasma and Niri on Wayland. Hyprland/Sway (wlroots) or
   X11 (Cinnamon, XFCE) would need another backend in `src/backend/`.
-- KDE: tested with a headless KWin 6.7, not yet in a Plasma session with
-  the tablet.
+- KDE: tested in Plasma 6.8. KWin doesn't resize the stream when the
+  monitor's mode changes, so after a resolution change the image can look
+  stretched until you reconnect.
+- The edge panel draws itself through X11 (XWayland) and is tested mainly
+  on GNOME. Camera, mic and speaker are only tested on the author's PC.
 - Niri: needs a free HDMI/DP connector on the GPU and the udev rule above;
   the virtual monitor runs at 60 Hz and the keyboard is translated with
   the US/Spanish layout.
-- No audio.
+- Audio is the tablet's mic and speaker; the PC's own sound isn't sent to the monitor.
 - The user interface is in Spanish for now.
 - WebRTC doesn't react to the browser's PLIs; it recovers with the
   periodic IDR (every 2 s).

@@ -1057,7 +1057,7 @@ fn spawn_adb_poller(polling: Arc<AtomicBool>, tx: mpsc::Sender<Msg>) {
 /// Banderas de los procesos de Encaje que no son un servidor de monitor o de
 /// ratón y teclado: el notch, la cámara, las apps en ventana, consultas…
 const NOT_SERVER: &[&str] = &[
-    "--gui", "--overlay", "--notch", "--camara", "--microfono", "--parlante", "--app", "--apps", "--estado", "--integrar",
+    "--gui", "--overlay", "--notch", "--borde", "--camara", "--microfono", "--parlante", "--app", "--apps", "--estado", "--integrar",
     "--preparar-camara", "--diagnostico", "--diagnose",
 ];
 
@@ -1071,7 +1071,7 @@ pub enum Proc {
 /// Los servidores de Encaje abiertos y la interfaz (`--gui`), sin contar
 /// este proceso.
 pub fn encaje_processes() -> Vec<(i32, Proc)> {
-    let Some(name) = std::env::current_exe().ok().and_then(|p| p.file_name().map(|n| n.to_owned())) else { return vec![] };
+    let Some(name) = crate::self_exe().ok().and_then(|p| p.file_name().map(|n| n.to_owned())) else { return vec![] };
     let me = std::process::id();
     std::fs::read_dir("/proc")
         .into_iter()
@@ -1093,7 +1093,9 @@ pub fn encaje_processes() -> Vec<(i32, Proc)> {
             if args.iter().any(|a| NOT_SERVER.iter().any(|f| f.as_bytes() == *a)) {
                 return None;
             }
-            let input = args.iter().any(|a| *a == b"--input-only" || *a == b"--solo-entrada");
+            // El servidor normal cambia de modo en caliente y lo deja escrito.
+            let input = args.iter().any(|a| *a == b"--input-only" || *a == b"--solo-entrada")
+                || crate::mode::of(pid) == Some(crate::mode::Mode::Control);
             Some((pid as i32, if input { Proc::Input } else { Proc::Monitor }))
         })
         .collect()
@@ -1206,7 +1208,7 @@ fn supervise(s: &mut State) {
 }
 
 fn spawn(mode: Mode, id: u64, tx: mpsc::Sender<Msg>) -> Result<Child> {
-    let exe = std::env::current_exe()?;
+    let exe = crate::self_exe()?;
     let mut cmd = Command::new(exe);
     cmd.args(config_args()).arg("--events");
     if mode == Mode::Input {
@@ -1254,7 +1256,7 @@ fn play_overlay(mode: Mode, monitor: &serde_json::Value) {
         "to": n[3],
         "color": mode.overlay_color(),
     });
-    let Ok(exe) = std::env::current_exe() else { return };
+    let Ok(exe) = crate::self_exe() else { return };
     if let Ok(mut child) = Command::new(exe).arg("--overlay").arg(spec.to_string()).stdout(Stdio::null()).spawn() {
         std::thread::spawn(move || child.wait());
     }
@@ -1281,7 +1283,7 @@ fn send_report() {
 // ---- Configuración ----
 
 /// Puerto del servidor, si encaje.conf lo cambia.
-fn config_port() -> u16 {
+pub(crate) fn config_port() -> u16 {
     let args = config_args();
     args.iter()
         .position(|a| a == "--port")
@@ -1312,6 +1314,18 @@ fn last_mode_file() -> PathBuf {
 /// Último modo y si ya se vio la guía.
 fn load_prefs() -> (Option<Mode>, bool) {
     parse_prefs(&std::fs::read(last_mode_file()).unwrap_or_default())
+}
+
+/// El modo que el usuario dejó encendido (lo comparten esta ventana y el
+/// borde): `Proc::Monitor`, `Proc::Input` o nada.
+pub fn wanted_server() -> Option<Proc> {
+    load_prefs().0.map(|m| if m == Mode::Input { Proc::Input } else { Proc::Monitor })
+}
+
+pub fn set_wanted_server(kind: Option<Proc>) {
+    let mode = kind.map(|k| if k == Proc::Input { Mode::Input } else { Mode::Monitor });
+    // Quien elige desde el borde ya pasó la guía.
+    save_prefs(mode, true);
 }
 
 fn parse_prefs(raw: &[u8]) -> (Option<Mode>, bool) {

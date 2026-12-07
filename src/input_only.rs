@@ -85,18 +85,21 @@ const GRACE: Duration = Duration::from_secs(15);
 
 /// El monitor virtual y lo que cuelga de él.
 struct Monitor {
-    display: Box<dyn backend::VirtualDisplay>,
-    capture: capture::Capture,
+    display: Arc<dyn backend::VirtualDisplay>,
+    capture: Arc<capture::Capture>,
     size: (u32, u32),
+    /// Es el del modo Monitor (ver `mode.rs`): no se le cambia el tamaño al
+    /// entrar, para que el escritorio no reacomode las pantallas.
+    shared: bool,
 }
 
 impl Monitor {
     async fn create(env: &backend::Environment, size: (u32, u32)) -> Result<Self> {
-        let display = backend::create(env, size.0, size.1).await?;
+        let display: Arc<dyn backend::VirtualDisplay> = backend::create(env, size.0, size.1).await?.into();
         // Hay que consumir el nodo de PipeWire para que el monitor exista. Con
         // el framerate variable de Mutter, y la ventana negra encima, casi no
         // llegan frames.
-        let capture = capture::spawn(
+        let capture = Arc::new(capture::spawn(
             display.node_id(),
             size.0,
             size.1,
@@ -104,9 +107,9 @@ impl Monitor {
             display.capture_follows_output(),
             Arc::new(capture::FrameSlot::default()),
             false,
-        );
+        ));
         events::set_monitor(display.placed());
-        Ok(Self { display, capture, size })
+        Ok(Self { display, capture, size, shared: false })
     }
 
     fn connector(&self) -> Option<String> {
@@ -219,6 +222,95 @@ pub async fn run(env: &backend::Environment, fixed: Option<(u32, u32)>) -> Resul
     }
 }
 
+/// Lo de Control que sobrevive a los cambios de modo: la ventana que recoge
+/// la entrada y el portapapeles se crean una vez por proceso.
+pub struct Kit {
+    grab: grab_window::GrabWindow,
+    events: mpsc::UnboundedReceiver<GrabEvent>,
+    clip: Option<(clipboard::Clipboard, mpsc::UnboundedReceiver<Clip>)>,
+}
+
+impl Kit {
+    pub fn new() -> Result<Self> {
+        let (events_tx, events) = mpsc::unbounded_channel();
+        let grab = grab_window::spawn(events_tx)?;
+        let clip = clipboard::spawn().map_err(|e| tracing::warn!("sin portapapeles compartido: {e:#}")).ok();
+        Ok(Self { grab, events, clip })
+    }
+}
+
+/// Tamaño del monitor que querría Control para la tablet conectada, para
+/// crearlo ya a su medida cuando el servidor arranca en modo Control.
+pub async fn tablet_monitor_size() -> Option<(u32, u32)> {
+    let serial = pick_device().await?;
+    let (mut server, port) = start_server(&serial).await.map_err(|e| tracing::warn!("{e:#}")).ok()?;
+    let size = async {
+        let stream = TcpStream::connect(("127.0.0.1", port)).await.ok()?;
+        let (rx, _tx) = stream.into_split();
+        match read_tablet(rx).recv().await {
+            Some(TabletMsg::Info(info)) => Some(info.monitor_size()),
+            _ => None,
+        }
+    }
+    .await;
+    let _ = tokio::time::timeout(Duration::from_millis(1500), server.wait()).await;
+    let _ = adb(&["-s", &serial, "forward", "--remove", &format!("tcp:{port}")]).await;
+    size
+}
+
+/// Control sobre el monitor del modo Monitor, sin crearlo ni quitarlo.
+/// Termina al volver a Monitor (o al cerrar).
+pub async fn run_shared(
+    kit: &mut Kit,
+    display: Arc<dyn backend::VirtualDisplay>,
+    capture: Arc<capture::Capture>,
+) {
+    let env = backend::Environment::detect();
+    let size = capture.geometry.get();
+    let mut monitor = Some(Monitor { display, capture, size, shared: true });
+    let mut waiting_logged = false;
+    events::emit("waiting");
+    'outer: while crate::mode::is_control() {
+        let serial = loop {
+            if let Some(serial) = pick_device().await {
+                break serial;
+            }
+            if !waiting_logged {
+                tracing::info!("Control: esperando a la tablet por USB…");
+                waiting_logged = true;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                _ = crate::mode::wait_for(crate::mode::Mode::Monitor) => break 'outer,
+                _ = quit_requested() => break 'outer,
+            }
+        };
+        waiting_logged = false;
+        let (mut server, port) = match start_server(&serial).await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("{e:#}");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+        };
+        let result = session(&env, None, port, &mut monitor, &kit.grab, &mut kit.events, &mut kit.clip).await;
+        let _ = tokio::time::timeout(Duration::from_millis(1500), server.wait()).await;
+        let _ = adb(&["-s", &serial, "forward", "--remove", &format!("tcp:{port}")]).await;
+        match result {
+            Ok(End::Lost) | Err(_) => {
+                if let Err(e) = result {
+                    tracing::warn!("{e:#}");
+                }
+                events::emit("disconnected");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Ok(_) => break,
+        }
+    }
+    kit.grab.detach();
+}
+
 /// Una conexión con la tablet. Crea el monitor virtual si no existe (o le
 /// cambia el tamaño) y reenvía la entrada hasta que algo termine.
 async fn session(
@@ -249,6 +341,7 @@ async fn session(
 
     let size = fixed.unwrap_or_else(|| info.monitor_size());
     match monitor {
+        Some(m) if m.shared => {}
         Some(m) if m.size != size => {
             m.display.resize(size.0, size.1, &m.capture).await;
             m.size = size;
@@ -321,6 +414,7 @@ async fn session(
                 }
             }
             _ = m.display.closed() => break End::Closed,
+            _ = crate::mode::wait_for(crate::mode::Mode::Monitor) => break End::Quit,
             _ = quit_requested() => {
                 tracing::info!("cerrando…");
                 break End::Quit;

@@ -67,8 +67,17 @@ final class PcFinder {
     }
 
     private void scan(int port) {
-        List<String> hosts = candidates();
         Set<String> alive = Collections.synchronizedSet(new LinkedHashSet<>());
+        // Primero por broadcast: en redes grandes es lo único que llega a tiempo.
+        for (Map.Entry<String, JSONObject> e : broadcast(port, 1200).entrySet()) {
+            JSONObject pc = probe(e.getKey(), e.getValue().optInt("port", port));
+            if (pc != null) {
+                alive.add(e.getKey());
+                found.put(e.getKey(), pc);
+            }
+        }
+        List<String> hosts = candidates();
+        hosts.removeAll(alive);
         ExecutorService pool = Executors.newFixedThreadPool(THREADS);
         for (String host : hosts) {
             pool.execute(() -> {
@@ -89,7 +98,15 @@ final class PcFinder {
         found.keySet().retainAll(alive);
     }
 
-    /** Las direcciones de la /24 de cada red local, sin la propia. */
+    /** Más grande no: tardaría minutos. Para eso está el broadcast. */
+    private static final int MAX_PREFIX_BITS = 22;
+
+    /**
+     * Las direcciones de cada red local, sin la propia. Se mira la red de
+     * verdad (/24, /23, /22…), hasta /22 (1022 equipos) alrededor de la
+     * tablet; antes solo la /24, y en redes /22 o más grandes (universidad,
+     * oficina, algunos routers) el PC quedaba fuera.
+     */
     private static List<String> candidates() {
         List<String> out = new ArrayList<>();
         try {
@@ -98,11 +115,22 @@ final class PcFinder {
                 for (InterfaceAddress ia : ni.getInterfaceAddresses()) {
                     InetAddress a = ia.getAddress();
                     if (!(a instanceof Inet4Address) || !a.isSiteLocalAddress()) continue;
+                    int bits = ia.getNetworkPrefixLength();
+                    if (bits <= 0 || bits > 30) bits = 24;
+                    bits = Math.max(bits, MAX_PREFIX_BITS);
                     byte[] b = a.getAddress();
-                    String prefix = (b[0] & 0xff) + "." + (b[1] & 0xff) + "." + (b[2] & 0xff) + ".";
-                    int self = b[3] & 0xff;
+                    int self = ((b[0] & 0xff) << 24) | ((b[1] & 0xff) << 16) | ((b[2] & 0xff) << 8) | (b[3] & 0xff);
+                    int mask = bits == 0 ? 0 : -1 << (32 - bits);
+                    int net = self & mask, size = 1 << (32 - bits);
+                    // Primero la /24 propia (lo más probable), después el resto.
+                    int near = self & 0xffffff00;
                     for (int i = 1; i < 255; i++) {
-                        if (i != self) out.add(prefix + i);
+                        int ip = near | i;
+                        if (ip != self && (ip & mask) == net) out.add(ip(ip));
+                    }
+                    for (int i = 1; i < size - 1; i++) {
+                        int ip = net | i;
+                        if (ip != self && (ip & 0xffffff00) != near) out.add(ip(ip));
                     }
                 }
             }
@@ -110,6 +138,93 @@ final class PcFinder {
             android.util.Log.w("Encaje", "buscar PCs: " + e);
         }
         return out;
+    }
+
+    private static String ip(int v) {
+        return ((v >>> 24) & 0xff) + "." + ((v >>> 16) & 0xff) + "." + ((v >>> 8) & 0xff) + "." + (v & 0xff);
+    }
+
+    /**
+     * Pregunta «¿hay un Encaje?» por broadcast UDP al puerto del visor y
+     * junta las respuestas durante {@code waitMs}: IP → {@code {id,name,port}}.
+     * Vacío si la red filtra el broadcast o el PC es de una versión anterior.
+     */
+    static Map<String, JSONObject> broadcast(int port, int waitMs) {
+        Map<String, JSONObject> out = new LinkedHashMap<>();
+        try (java.net.DatagramSocket s = new java.net.DatagramSocket()) {
+            s.setBroadcast(true);
+            byte[] ask = "ENCAJE?".getBytes(StandardCharsets.US_ASCII);
+            Set<InetAddress> targets = new LinkedHashSet<>();
+            targets.add(InetAddress.getByName("255.255.255.255"));
+            for (NetworkInterface ni : Collections.list(NetworkInterface.getNetworkInterfaces())) {
+                if (!ni.isUp() || ni.isLoopback()) continue;
+                for (InterfaceAddress ia : ni.getInterfaceAddresses()) {
+                    if (ia.getBroadcast() != null) targets.add(ia.getBroadcast());
+                }
+            }
+            // Dos rondas: el primer paquete a veces se pierde con la WiFi dormida.
+            for (int round = 0; round < 2; round++) {
+                for (InetAddress t : targets) {
+                    try {
+                        s.send(new java.net.DatagramPacket(ask, ask.length, t, port));
+                    } catch (IOException ignored) { }
+                }
+            }
+            long until = android.os.SystemClock.elapsedRealtime() + waitMs;
+            byte[] buf = new byte[1024];
+            while (true) {
+                long left = until - android.os.SystemClock.elapsedRealtime();
+                if (left <= 0) break;
+                s.setSoTimeout((int) left);
+                java.net.DatagramPacket p = new java.net.DatagramPacket(buf, buf.length);
+                try {
+                    s.receive(p);
+                } catch (java.net.SocketTimeoutException e) {
+                    break;
+                }
+                try {
+                    JSONObject reply = new JSONObject(new String(p.getData(), 0, p.getLength(), StandardCharsets.UTF_8));
+                    if (reply.optInt("encaje") == 1) out.put(p.getAddress().getHostAddress(), reply);
+                } catch (JSONException ignored) { }
+            }
+        } catch (IOException e) {
+            android.util.Log.i("Encaje", "broadcast: " + e);
+        }
+        return out;
+    }
+
+    /**
+     * Busca el PC {@code id} en la red de ahora (para cuando la tablet o el
+     * PC cambiaron de red y su IP ya no es la de antes). Prueba primero las
+     * direcciones de {@code hints}, después el broadcast y al final la red
+     * equipo por equipo. Devuelve la IP o {@code null}.
+     */
+    static String locate(String id, int port, List<String> hints) {
+        if (id == null || id.isEmpty()) return null;
+        for (String h : hints) {
+            JSONObject info = info(h, port, 700, 1200);
+            if (info != null && id.equals(info.optString("id"))) return h;
+        }
+        for (Map.Entry<String, JSONObject> e : broadcast(port, 1500).entrySet()) {
+            if (id.equals(e.getValue().optString("id"))) return e.getKey();
+        }
+        List<String> hosts = candidates();
+        java.util.concurrent.atomic.AtomicReference<String> hit = new java.util.concurrent.atomic.AtomicReference<>();
+        ExecutorService pool = Executors.newFixedThreadPool(THREADS);
+        for (String host : hosts) {
+            pool.execute(() -> {
+                if (hit.get() != null) return;
+                JSONObject info = info(host, port, CONNECT_MS, READ_MS);
+                if (info != null && id.equals(info.optString("id"))) hit.compareAndSet(null, host);
+            });
+        }
+        pool.shutdown();
+        try {
+            pool.awaitTermination(40, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            pool.shutdownNow();
+        }
+        return hit.get();
     }
 
     /** Pide /info; {@code null} si ahí no hay un servidor de Encaje. */

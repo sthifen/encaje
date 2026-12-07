@@ -42,6 +42,9 @@ STAGE="$DIST/$NAME"
 mkdir -p "$STAGE"
 cp "$BIN" "$PKG/encaje-launch" "$PKG/encaje.desktop" \
    "$PKG/encaje.svg" "$PKG/install.sh" "$STAGE/"
+# La app de Android: los primeros pasos la instalan sola por adb.
+APK="$ROOT/android/encaje.apk"
+[[ -f "$APK" ]] && cp "$APK" "$STAGE/" || echo "  (sin android/encaje.apk: los primeros pasos no podrán instalar la app)"
 chmod 755 "$STAGE/encaje" "$STAGE/encaje-launch" "$STAGE/install.sh"
 tar -C "$DIST" -czf "$DIST/$NAME.tar.gz" "$NAME"
 rm -rf "$STAGE"
@@ -53,6 +56,7 @@ mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/applications" \
 install -m 755 "$BIN" "$APPDIR/usr/bin/encaje"
 install -m 755 "$PKG/encaje-launch" "$APPDIR/AppRun"
 install -m 644 "$PKG/encaje.svg" "$APPDIR/encaje.svg"
+[[ -f "$APK" ]] && install -D -m 644 "$APK" "$APPDIR/usr/share/encaje/encaje.apk"
 install -m 644 "$PKG/encaje.svg" "$APPDIR/usr/share/icons/hicolor/scalable/apps/"
 sed "s|^Exec=.*|Exec=encaje-launch|; \$a X-AppImage-Version=$VERSION" \
     "$PKG/encaje.desktop" > "$APPDIR/encaje.desktop"

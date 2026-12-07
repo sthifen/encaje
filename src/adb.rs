@@ -24,7 +24,9 @@ pub async fn watch(port: u16, extra_ports: Vec<u16>) {
     // una ejecución anterior y entonces no se crea aquí).
     let mut opened: HashSet<String> = HashSet::new();
     loop {
-        for serial in list_devices().await {
+        // Por WiFi (ver wireless.rs) no: el monitor por WiFi va directo, y
+        // no hay que abrir el visor en un celular solo porque llegó a casa.
+        for serial in list_devices().await.into_iter().filter(|s| !crate::wireless::is_wifi_serial(s)) {
             let fresh = !has_reverse(&serial, &spec).await;
             if fresh {
                 if adb(&["-s", &serial, "reverse", &spec, &spec]).await.is_none() {
@@ -36,7 +38,11 @@ pub async fn watch(port: u16, extra_ports: Vec<u16>) {
                 tracing::info!("USB: {serial} conectado (http://localhost:{port})");
                 warned.remove(&serial);
             }
-            if fresh || opened.insert(serial.clone()) {
+            // En modo Control la tablet muestra su Android: no abrir el
+            // visor. Olvidar dónde se abrió hace que se reabra al volver.
+            if crate::mode::is_control() {
+                opened.clear();
+            } else if fresh || opened.insert(serial.clone()) {
                 open_app(&serial).await;
             }
             forward_extra_ports(&serial, &extra_ports).await;

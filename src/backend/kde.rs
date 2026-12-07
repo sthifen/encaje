@@ -40,7 +40,7 @@ use wayland_protocols::xdg::xdg_output::zv1::client::{zxdg_output_manager_v1, zx
 
 use crate::capture::Capture;
 
-use super::layout::{Rect, VirtualMonitor};
+use super::layout::{Rect, VirtualMonitor, snap};
 use super::{InputEvent, VirtualDisplay, button_code, clamp01};
 
 #[allow(dead_code, unused_imports, non_upper_case_globals, non_camel_case_types, clippy::all)]
@@ -79,8 +79,9 @@ fn is_ours(connector: &str) -> bool {
     connector == OUTPUT_NAME || connector.strip_suffix(OUTPUT_NAME).is_some_and(|p| p.ends_with('-'))
 }
 const OUTPUT_DESCRIPTION: &str = "Tablet (Encaje)";
-/// El cursor se dibuja dentro de la imagen.
-const POINTER_EMBEDDED: u32 = 2;
+/// El cursor llega como metadatos y lo dibuja la captura: en KWin 6.8 el
+/// modo «incrustado» (2) no lo pinta en el stream de un monitor virtual.
+const POINTER_METADATA: u32 = 4;
 /// `wl_pointer.axis`.
 const AXIS_VERTICAL: u32 = 0;
 const AXIS_HORIZONTAL: u32 = 1;
@@ -96,7 +97,7 @@ const INTERFACES: &str = "zkde_screencast_unstable_v1,org_kde_kwin_fake_input";
 /// datos de aplicaciones de KDE (ksycoca), que es donde mira KWin. Devuelve
 /// si hubo que cambiarlo.
 fn register_desktop_file() -> Result<bool> {
-    let exe = std::env::current_exe()?.canonicalize()?;
+    let exe = crate::self_exe()?.canonicalize()?;
     let dir = std::env::var_os("XDG_DATA_HOME")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"))
@@ -138,6 +139,9 @@ struct State {
     created: Option<oneshot::Sender<Result<u32>>>,
     closed: watch::Sender<bool>,
     placed: watch::Sender<Option<VirtualMonitor>>,
+    /// Posición nueva para el monitor virtual cuando se monta sobre otra
+    /// pantalla (conector, x, y).
+    unoverlap: tokio::sync::mpsc::UnboundedSender<Vec<(String, i32, i32)>>,
     quit: Arc<AtomicBool>,
 }
 
@@ -156,6 +160,34 @@ impl State {
         let infos = self.outputs.values().map(|(_, i)| i).filter(|i| i.size.0 > 0);
         let (virt, physical): (Vec<&OutputInfo>, Vec<&OutputInfo>) =
             infos.partition(|i| i.name.as_deref().is_some_and(is_ours));
+        // KWin no recoloca las pantallas cuando el monitor virtual crece (al
+        // elegir 1920x1080 en Ajustes, o al pedir la tablet otro tamaño): se
+        // queda encima de la vecina y la tablet muestra media pantalla ajena.
+        if let Some(v) = virt.first() {
+            let r = rect(v);
+            let others: Vec<(&OutputInfo, Rect)> = physical.iter().map(|i| (*i, rect(i))).collect();
+            let rects: Vec<Rect> = others.iter().map(|(_, r)| *r).collect();
+            let bad = rects.iter().any(|o| o.overlaps(&r)) || (!rects.is_empty() && rects.iter().all(|o| o.shared_edge(&r) == 0));
+            if bad {
+                let (x, y) = snap(&rects, r.w, r.h, (r.x, r.y));
+                // KWin no acepta coordenadas negativas: si la tablet queda a
+                // la izquierda o arriba, se corre todo lo demás.
+                let (dx, dy) = ((-x).max(0), (-y).max(0));
+                let name = v.name.clone().unwrap_or_else(|| format!("Virtual-{OUTPUT_NAME}"));
+                // Todas las pantallas, no sólo la tablet: kscreen-doctor usa
+                // sus propias coordenadas, que no siempre empiezan en 0 como
+                // las de Wayland (KWin normaliza), así que una sola posición
+                // caería en otro lugar.
+                let mut layout = vec![(name, x + dx, y + dy)];
+                layout.extend(others.iter().filter_map(|(i, r)| Some((i.name.clone()?, r.x + dx, r.y + dy))));
+                if (x, y) != (r.x, r.y) {
+                    let _ = self.unoverlap.send(layout);
+                }
+            }
+        }
+        if let Some(v) = virt.first() {
+            crate::capture::set_cursor_space(v.size.0.max(0) as u32, v.size.1.max(0) as u32);
+        }
         let info = virt.first().map(|v| {
             VirtualMonitor::new(v.name.as_deref().unwrap_or(OUTPUT_NAME), rect(v), physical.iter().map(|i| rect(i)))
         });
@@ -314,10 +346,13 @@ pub struct KdeDisplay {
     quit: Arc<AtomicBool>,
     /// Para avisar una sola vez de que el teclado no está disponible.
     warned_keys: Mutex<bool>,
+    /// Dedos abajo (posición global) y el último punto tocado.
+    touches: Mutex<(HashMap<u32, (f64, f64)>, Option<(f64, f64)>)>,
 }
 
 impl KdeDisplay {
     pub async fn create(width: u32, height: u32) -> Result<Self> {
+        crate::capture::draw_cursor_from_metadata();
         let registered = register_desktop_file().unwrap_or_else(|e| {
             tracing::warn!("no se pudo registrar el acceso directo para KWin: {e:#}");
             false
@@ -354,12 +389,30 @@ impl KdeDisplay {
         let (closed_tx, closed) = watch::channel(false);
         let (placed_tx, placed) = watch::channel(None);
         let quit = Arc::new(AtomicBool::new(false));
+        let (unoverlap_tx, mut unoverlap_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<(String, i32, i32)>>();
+        tokio::spawn(async move {
+            let mut last: Option<(Vec<(String, i32, i32)>, std::time::Instant)> = None;
+            while let Some(want) = unoverlap_rx.recv().await {
+                // KWin manda varios `done` por cambio: no repetir la misma orden.
+                if last.as_ref().is_some_and(|(w, t)| *w == want && t.elapsed() < std::time::Duration::from_secs(3)) {
+                    continue;
+                }
+                let (_, x, y) = &want[0];
+                tracing::info!("el monitor virtual pisa otra pantalla o quedó suelto: se mueve a {x},{y}");
+                let args: Vec<String> = want.iter().map(|(c, x, y)| format!("output.{c}.position.{x},{y}")).collect();
+                if let Err(e) = kscreen_doctor(&args).await {
+                    tracing::warn!("no se pudo mover el monitor virtual: {e:#}");
+                }
+                last = Some((want, std::time::Instant::now()));
+            }
+        });
         let mut state = State {
             xdg_manager: globals.bind(&qh, 2..=3, ()).ok(),
             outputs: HashMap::new(),
             created: Some(created_tx),
             closed: closed_tx,
             placed: placed_tx,
+            unoverlap: unoverlap_tx,
             quit: quit.clone(),
         };
         // Las pantallas que ya existían.
@@ -377,12 +430,12 @@ impl KdeDisplay {
                 width as i32,
                 height as i32,
                 1.0,
-                POINTER_EMBEDDED,
+                POINTER_METADATA,
                 &qh,
                 (),
             )
         } else {
-            screencast.stream_virtual_output(OUTPUT_NAME.into(), width as i32, height as i32, 1.0, POINTER_EMBEDDED, &qh, ())
+            screencast.stream_virtual_output(OUTPUT_NAME.into(), width as i32, height as i32, 1.0, POINTER_METADATA, &qh, ())
         };
         conn.flush()?;
 
@@ -430,6 +483,7 @@ impl KdeDisplay {
             placed,
             quit,
             warned_keys: Mutex::new(false),
+            touches: Mutex::new((HashMap::new(), None)),
         })
     }
 
@@ -498,17 +552,37 @@ impl VirtualDisplay for KdeDisplay {
             }
             InputEvent::TouchDown { id, x, y } => {
                 let Some((x, y)) = self.global(x, y) else { return Ok(()) };
+                let mut t = self.touches.lock().unwrap();
+                t.0.insert(id, (x, y));
+                t.1 = Some((x, y));
                 f.touch_down(id, x, y);
                 f.touch_frame();
             }
             InputEvent::TouchMove { id, x, y } => {
                 let Some((x, y)) = self.global(x, y) else { return Ok(()) };
+                let mut t = self.touches.lock().unwrap();
+                t.0.insert(id, (x, y));
+                t.1 = Some((x, y));
                 f.touch_motion(id, x, y);
                 f.touch_frame();
             }
             InputEvent::TouchUp { id } => {
                 f.touch_up(id);
                 f.touch_frame();
+                // KWin esconde el cursor al tocar y el toque no lo mueve: se
+                // quedaba invisible en otra pantalla. Al levantar el último
+                // dedo se lleva al punto tocado, y así vuelve a verse en la
+                // tablet (como en GNOME, donde el toque arrastra el puntero).
+                let mut t = self.touches.lock().unwrap();
+                t.0.remove(&id);
+                if t.0.is_empty()
+                    && let Some((x, y)) = t.1.take()
+                {
+                    if std::env::var_os("ENCAJE_DEBUG_CURSOR").is_some() {
+                        tracing::info!("toque → puntero a {x},{y} (monitor {:?})", self.placed.borrow().as_ref().map(|m| m.rect));
+                    }
+                    f.pointer_motion_absolute(x, y);
+                }
             }
             InputEvent::Key { keysym, down } => {
                 if f.version() >= KEYSYM_SINCE {

@@ -4,9 +4,16 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <!-- Sólo para leer el QR del PC; sin cámara la app funciona igual. -->
+    <!-- WifiLock: que la WiFi no se duerma mientras se ve el monitor. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Para leer el QR del PC y para usar la cámara como webcam del PC;
+         sin cámara la app funciona igual. -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <!-- Micrófono de la tablet para el PC (encaje: cámara y audio sin adb).
+         Se pide la primera vez que el PC lo usa. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
 
     <!-- Ver las apps del cajón, para mostrarlas en el PC (IconExport). -->

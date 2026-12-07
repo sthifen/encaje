@@ -35,10 +35,10 @@ impl Blocked {
         match self {
             Blocked::Firewalld { zones } => zones
                 .iter()
-                .map(|z| format!("sudo firewall-cmd --zone={z} --permanent --add-port={first}-{last}/tcp && sudo firewall-cmd --reload"))
+                .map(|z| format!("sudo firewall-cmd --zone={z} --permanent --add-port={first}-{last}/tcp --add-port={first}/udp && sudo firewall-cmd --reload"))
                 .collect::<Vec<_>>()
                 .join("\n"),
-            Blocked::Ufw => format!("sudo ufw allow {first}:{last}/tcp"),
+            Blocked::Ufw => format!("sudo ufw allow {first}:{last}/tcp && sudo ufw allow {first}/udp"),
         }
     }
 }
@@ -66,11 +66,11 @@ pub fn open(port: u16, blocked: &Blocked) -> anyhow::Result<()> {
             .iter()
             .map(|z| {
                 let z = shell_word(z);
-                format!("firewall-cmd --zone={z} --add-port={first}-{last}/tcp && firewall-cmd --zone={z} --permanent --add-port={first}-{last}/tcp")
+                format!("firewall-cmd --zone={z} --add-port={first}-{last}/tcp --add-port={first}/udp && firewall-cmd --zone={z} --permanent --add-port={first}-{last}/tcp --add-port={first}/udp")
             })
             .collect::<Vec<_>>()
             .join(" && "),
-        Blocked::Ufw => format!("ufw allow {first}:{last}/tcp"),
+        Blocked::Ufw => format!("ufw allow {first}:{last}/tcp && ufw allow {first}/udp"),
     };
     let status = Command::new("pkexec").args(["sh", "-c", &script]).status()?;
     anyhow::ensure!(status.success(), "no se abrió el cortafuegos ({status})");

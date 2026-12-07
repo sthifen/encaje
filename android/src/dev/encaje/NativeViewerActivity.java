@@ -83,7 +83,18 @@ public class NativeViewerActivity extends Activity implements SurfaceHolder.Call
 
     private static final int[] RATES = {144, 120, 90, 75, 60, 48, 30};
 
-    private String host;
+    private volatile String host;
+    /** La IP con la que se abrió el visor: se prueba también al buscar el PC. */
+    private String firstHost;
+    /** Id del PC (de /info): lo reconoce aunque cambie de IP o de red. */
+    private volatile String pcId;
+    /** Conexiones fallidas seguidas; a la tercera se busca el PC de nuevo. */
+    private volatile int failures;
+    private volatile boolean locating;
+    /** Cámara, micrófono y parlante para el PC sin adb. */
+    private MediaLink media;
+    private Object netCallback;
+    private volatile Object lastNetwork;
     private volatile int port;
     private String clientId;
     /** Sólo la primera conexión cuenta como elección; al reconectar es "auto". */
@@ -150,7 +161,12 @@ public class NativeViewerActivity extends Activity implements SurfaceHolder.Call
             old.finish();
         }
         host = getIntent().getStringExtra(EXTRA_HOST);
+        firstHost = host;
         port = getIntent().getIntExtra(EXTRA_PORT, 8787);
+        media = new MediaLink(this);
+        media.start();
+        watchNetwork();
+        learnPcId();
         prefs = getSharedPreferences("encaje", MODE_PRIVATE);
         mode = getIntent().getStringExtra(EXTRA_MODE);
         clientId = MainActivity.clientId(prefs);
@@ -250,8 +266,12 @@ public class NativeViewerActivity extends Activity implements SurfaceHolder.Call
 
     private void videoLoop() {
         while (running) {
-            try (WebSocketClient ws = WebSocketClient.connect(host, port, "/ws/video" + identity(), 3000)) {
+            String target = host;
+            media.setPeer(target);
+            try (WebSocketClient ws = WebSocketClient.connect(target, port, "/ws/video" + identity(), 3000)) {
                 videoWs = ws;
+                failures = 0;
+                if (pcId == null) learnPcId();
                 codec.post(() -> { waitKey = true; pending.clear(); });
                 while (running) {
                     WebSocketClient.Message m = ws.read();
@@ -275,6 +295,7 @@ public class NativeViewerActivity extends Activity implements SurfaceHolder.Call
                     ui.post(this::finish);
                 } else if (running) {
                     setStatus("Desconectado · reintentando…\n" + e.getMessage());
+                    if (++failures >= 3) relocate();
                     sleep(1000);
                 }
             } finally {
@@ -285,8 +306,83 @@ public class NativeViewerActivity extends Activity implements SurfaceHolder.Call
 
     /** Quién soy, para que el PC sepa a qué tablet le toca el monitor. */
     private String identity() {
+        boolean tablet = getResources().getConfiguration().smallestScreenWidthDp >= 600;
         return "?client=" + Uri.encode(clientId) + "&name=" + Uri.encode(Build.MODEL)
-                + "&mode=" + mode;
+                + "&mode=" + mode + (media != null ? media.query(tablet) : "");
+    }
+
+    // ── Cambios de red ──────────────────────────────────────────────────────
+
+    /** Pregunta al PC su id, para poder reconocerlo si cambia de IP. */
+    private void learnPcId() {
+        String h = host;
+        int p = port;
+        new Thread(() -> {
+            org.json.JSONObject info = PcFinder.info(h, p, 2000, 2500);
+            String id = info == null ? "" : info.optString("id", "");
+            if (!id.isEmpty()) pcId = id;
+        }, "encaje-id-pc").start();
+    }
+
+    /**
+     * La IP del PC dejó de responder: buscarlo por su id en la red de ahora
+     * (la tablet o el PC cambiaron de red, el router dio otra IP…).
+     */
+    private void relocate() {
+        String id = pcId;
+        if (id == null || locating) return;
+        locating = true;
+        String old = host;
+        new Thread(() -> {
+            try {
+                setStatus("Buscando el PC en esta red…");
+                java.util.List<String> hints = new java.util.ArrayList<>();
+                if (firstHost != null && !firstHost.equals(old)) hints.add(firstHost);
+                String found = PcFinder.locate(id, port, hints);
+                if (found != null && !found.equals(host)) {
+                    android.util.Log.i("Encaje", "el PC cambió de IP: " + old + " → " + found);
+                    host = found;
+                    failures = 0;
+                }
+            } finally {
+                locating = false;
+            }
+        }, "encaje-buscar-pc").start();
+    }
+
+    /**
+     * Al cambiar de red (otra WiFi, 2,4 ↔ 5 GHz, datos) las conexiones viejas
+     * quedan colgadas: se cierran ya para reconectar sin esperar al latido,
+     * y si el PC no está en la IP de antes se le busca enseguida.
+     */
+    private void watchNetwork() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return;
+        android.net.ConnectivityManager cm = (android.net.ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+        if (cm == null) return;
+        android.net.ConnectivityManager.NetworkCallback cb = new android.net.ConnectivityManager.NetworkCallback() {
+            @Override public void onAvailable(android.net.Network network) {
+                Object before = lastNetwork;
+                lastNetwork = network;
+                if (before == null || before.equals(network) || !running) return;
+                android.util.Log.i("Encaje", "cambió la red: se reconecta");
+                failures = 2; // si falla el primer intento, a buscar el PC
+                WebSocketClient v = videoWs, i = inputWs;
+                if (v != null) v.close();
+                if (i != null) i.close();
+            }
+        };
+        try {
+            cm.registerDefaultNetworkCallback(cb);
+            netCallback = cb;
+        } catch (RuntimeException e) {
+            android.util.Log.w("Encaje", "no se pueden seguir los cambios de red: " + e);
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(code, permissions, results);
+        if (media != null) media.onPermission(code, results);
     }
 
     private void onServerText(String text) {
@@ -687,6 +783,7 @@ public class NativeViewerActivity extends Activity implements SurfaceHolder.Call
         while (running) {
             try {
                 WebSocketClient ws = WebSocketClient.connect(host, port, "/ws/input" + identity(), 3000);
+                if (!running) { ws.close(); break; }
                 inputWs = ws;
                 ui.post(this::sendSize);
                 ws.read(); // el servidor no manda nada: vuelve al cerrarse
@@ -898,9 +995,28 @@ public class NativeViewerActivity extends Activity implements SurfaceHolder.Call
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        WifiPerf.acquire(this);
+    }
+
+    @Override
+    protected void onStop() {
+        if (current == this || current == null) WifiPerf.release();
+        super.onStop();
+    }
+
+    @Override
     protected void onDestroy() {
         if (current == this) current = null;
         running = false;
+        if (media != null) media.stop();
+        if (netCallback != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            try {
+                ((android.net.ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE))
+                        .unregisterNetworkCallback((android.net.ConnectivityManager.NetworkCallback) netCallback);
+            } catch (RuntimeException ignored) { }
+        }
         WebSocketClient v = videoWs, i = inputWs;
         if (v != null) v.close();
         if (i != null) i.close();

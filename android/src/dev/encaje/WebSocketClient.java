@@ -29,6 +29,8 @@ final class WebSocketClient implements Closeable {
     }
 
     private final Socket socket;
+    private static final int IDLE_TIMEOUT_MS = 5000;
+    private volatile boolean heartbeat;
     private final DataInputStream in;
     private final OutputStream out;
 
@@ -86,7 +88,17 @@ final class WebSocketClient implements Closeable {
             in.readFully(data);
             if (mask != null) for (int i = 0; i < data.length; i++) data[i] ^= mask[i & 3];
             int op = b0 & 0x0f;
-            if (op == 0x9) { send(0xA, data); continue; }
+            if (op == 0x9) {
+                // Un servidor que manda latidos (ping cada 1,5 s): desde ahí,
+                // 5 s sin nada = conexión muerta (cambio de red) y se reconecta.
+                // Con uno viejo sin pings se sigue esperando sin límite.
+                if (!heartbeat) {
+                    heartbeat = true;
+                    try { socket.setSoTimeout(IDLE_TIMEOUT_MS); } catch (IOException ignored) { }
+                }
+                send(0xA, data);
+                continue;
+            }
             if (op == 0x8) throw new IOException("cerrado por el servidor");
             if (op == TEXT || op == BINARY) return new Message(op, data);
         }

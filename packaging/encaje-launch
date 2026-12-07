@@ -1,9 +1,9 @@
 #!/bin/sh
 # Lanzador de Encaje.
 #
-# Desde el menú de aplicaciones abre la ventana para elegir el modo (tablet
-# como segundo monitor, o sólo ratón y teclado). Desde una terminal arranca
-# el servidor directamente.
+# Desde el menú de aplicaciones abre el borde de Encaje (la rayita bajo la
+# barra con tus aparatos). Desde una terminal arranca el servidor
+# directamente. Con argumentos, los pasa tal cual.
 #
 # Opciones por defecto en ~/.config/encaje.conf, p. ej.:
 #   --width 2340 --height 1080 --fps 60
@@ -18,12 +18,19 @@ CONF="${XDG_CONFIG_HOME:-$HOME/.config}/encaje.conf"
 DEFAULTS="${ENCAJE_ARGS:-}"
 [ -z "$DEFAULTS" ] && [ -f "$CONF" ] && DEFAULTS="$(grep -v '^#' "$CONF" | tr '\n' ' ')"
 
+# Con argumentos (el borde lanzando --camara, --events, --app…, o el
+# arranque de sesión con --borde): tal cual, sin abrir la ventana.
+if [ $# -gt 0 ]; then
+    exec "$BIN" "$@"
+fi
+
 # Desde una terminal: el servidor directamente, con su registro a la vista.
 if [ -t 1 ]; then
     # shellcheck disable=SC2086
     exec "$BIN" $DEFAULTS "$@"
 fi
 
-# Desde el menú de aplicaciones: la ventana para elegir el modo (lee ella
-# misma ~/.config/encaje.conf).
-exec "$BIN" --gui "$@"
+# Desde el menú de aplicaciones: el borde (la rayita bajo la barra), ya
+# desplegado. Si ya estaba corriendo, solo se despliega. La ventana clásica
+# sigue en `encaje --gui`.
+exec "$BIN" --borde --abrir

@@ -36,7 +36,7 @@ pub struct AppState {
     pub keyreq: KeyframeRequest,
     pub rate: Arc<BitrateControl>,
     pub input: mpsc::UnboundedSender<InputEvent>,
-    pub capture: Capture,
+    pub capture: Arc<Capture>,
     pub display: Arc<dyn VirtualDisplay>,
     /// La resolución sigue a los visores (si no se fijó con --width/--height).
     pub auto_size: bool,
@@ -59,19 +59,26 @@ struct ViewerQuery {
     /// El puesto lo ocupa esta conexión de entrada y no la de vídeo: así lo
     /// hace el visor web, que por WebRTC no tiene una conexión de vídeo.
     seat: Option<String>,
+    /// `PUERTO.TOKEN` donde la app atiende cámara, micrófono y parlante sin
+    /// adb (ver `media_link.rs`).
+    media: Option<String>,
+    /// `1` si es una tablet.
+    tablet: Option<String>,
 }
 
 impl ViewerQuery {
+    /// Deja anotada la tablet para la cámara y el audio sin adb.
+    fn register_media(&self, peer: SocketAddr) -> Option<crate::media_link::Registration> {
+        let (client, media) = (self.client.as_deref()?, self.media.as_deref()?);
+        let name = self.name.clone().unwrap_or_else(|| peer.ip().to_string());
+        crate::media_link::register(client, &name, peer, media, self.tablet.as_deref() == Some("1"))
+    }
+
     /// Pide el monitor; si lo usa otro, se lo dice al visor y da `Err`.
     async fn claim(&self, s: &AppState, peer: SocketAddr, socket: &mut WebSocket) -> Result<Option<Seat>, ()> {
         let Some(client) = self.client.clone() else { return Ok(None) };
-        if self.mode.as_deref() == Some("extra") {
-            // Ya tiene otro monitor (o no cabe): este visor no sigue aquí.
-            let reply = match s.extras.add(&client).await {
-                Some(port) => json!({ "type": "moved", "port": port }).to_string().into(),
-                None => notice_text("full", "", false),
-            };
-            let _ = socket.send(Message::Text(reply)).await;
+        if self.wants_extra() {
+            send_to_extra(&s.extras, &client, socket).await;
             return Err(());
         }
         // Por `adb reverse` el visor llega desde este mismo equipo.
@@ -86,6 +93,23 @@ impl ViewerQuery {
             }
         }
     }
+}
+
+impl ViewerQuery {
+    /// «Añadir otro monitor»: no compite por este, se le da uno propio.
+    fn wants_extra(&self) -> bool {
+        self.client.is_some() && self.mode.as_deref() == Some("extra")
+    }
+}
+
+/// Crea (o reusa) el monitor extra de `client` y le dice al visor a qué
+/// puerto pasarse. El visor no sigue en esta conexión.
+async fn send_to_extra(extras: &Extras, client: &str, socket: &mut WebSocket) {
+    let reply = match extras.add(client).await {
+        Some(port) => json!({ "type": "moved", "port": port }).to_string().into(),
+        None => notice_text("full", "", false),
+    };
+    let _ = socket.send(Message::Text(reply)).await;
 }
 
 /// Lo que dice la ventana del PC sobre quién usa los monitores.
@@ -135,6 +159,64 @@ pub async fn serve(state: AppState, listener: tokio::net::TcpListener) -> anyhow
     Ok(())
 }
 
+/// Sala de espera: el puerto ya escucha pero todavía no hay monitor virtual.
+///
+/// Crear el monitor hace que el escritorio reacomode todas las pantallas (y
+/// redibuje fondos, barras…). En algunos equipos ese golpe basta para tumbar
+/// una GPU frágil, y no tiene sentido darlo solo por mostrar el QR o por tener
+/// Encaje abierto. Aquí se contesta `/info` igual que siempre, para que el
+/// lanzador vea el PC; en cuanto un visor pide vídeo, entrada o WebRTC se
+/// responde 503 (los visores reintentan en ~1 s) y se sale para crear el
+/// monitor de verdad.
+///
+/// «Añadir otro monitor» no espera: el monitor extra es otro proceso y se
+/// crea ya, sin crear también el principal (que nadie pidió).
+pub async fn lobby(listener: tokio::net::TcpListener, size: (u32, u32), extras: Arc<Extras>) -> anyhow::Result<()> {
+    let wanted = Arc::new(tokio::sync::Notify::new());
+    let info = json!({ "width": size.0, "height": size.1, "fps": 60, "auto_size": true, "name": crate::lan::hostname(), "id": crate::lan::server_id(), "owner": "", "extend": extras.supported() });
+    let ws_enter = {
+        let wanted = wanted.clone();
+        move |ws: WebSocketUpgrade, Query(q): Query<ViewerQuery>| {
+            let (wanted, extras) = (wanted.clone(), extras.clone());
+            async move {
+                if q.wants_extra() {
+                    let client = q.client.clone().unwrap_or_default();
+                    return ws.on_upgrade(move |mut socket| async move { send_to_extra(&extras, &client, &mut socket).await });
+                }
+                wanted.notify_one();
+                (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "1")], "preparando el monitor").into_response()
+            }
+        }
+    };
+    let enter = {
+        let wanted = wanted.clone();
+        move || {
+            let wanted = wanted.clone();
+            async move {
+                wanted.notify_one();
+                (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "1")], "preparando el monitor")
+            }
+        }
+    };
+    let app = Router::new()
+        .route("/", get(index))
+        .route("/info", get(move || {
+            let info = info.clone();
+            async move { ([(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")], Json(info)) }
+        }))
+        .route("/offer", post(enter))
+        .route("/ws/video", get(ws_enter.clone()))
+        .route("/ws/input", get(ws_enter));
+    tracing::info!("esperando a una tablet (sin monitor virtual todavía)");
+    crate::events::emit("waiting");
+    tokio::select! {
+        r = axum::serve(listener, app) => r?,
+        _ = wanted.notified() => tracing::info!("una tablet quiere entrar: se crea el monitor"),
+        _ = crate::mode::wait_for(crate::mode::Mode::Control) => tracing::info!("modo Control: se crea el monitor"),
+    }
+    Ok(())
+}
+
 async fn index() -> impl IntoResponse {
     (
         [(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")],
@@ -155,6 +237,9 @@ async fn offer(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Json(offer): Json<RTCSessionDescription>,
 ) -> Response {
+    if let Some(r) = in_control() {
+        return r;
+    }
     tracing::info!("oferta WebRTC de {peer}");
     match crate::rtc_peer::answer(offer, peer.ip(), s.frames.subscribe(), s.keyreq.clone()).await
     {
@@ -169,18 +254,31 @@ async fn offer(
     }
 }
 
+/// En modo Control no se atiende a visores (ver `mode.rs`).
+fn in_control() -> Option<Response> {
+    crate::mode::is_control().then(|| {
+        (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "2")], "la tablet está en modo Control").into_response()
+    })
+}
+
 async fn ws_video(
     ws: WebSocketUpgrade,
     State(s): State<Arc<AppState>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Query(q): Query<ViewerQuery>,
 ) -> Response {
+    // Otra tablet puede añadir su monitor aunque esta esté en Control.
+    if !q.wants_extra() && let Some(r) = in_control() {
+        return r;
+    }
     ws.on_upgrade(move |mut socket| async move {
         let Ok(seat) = q.claim(&s, peer, &mut socket).await else { return };
         tracing::info!("visor WebSocket conectado: {peer}");
+        let media = q.register_media(peer);
         crate::events::connected();
         stream_video(socket, s.clone(), seat.as_ref()).await;
         tracing::info!("visor WebSocket desconectado: {peer}");
+        drop(media);
         if let Some(seat) = seat {
             s.viewers.release(seat.session);
         }
@@ -225,14 +323,25 @@ async fn stream_video(mut socket: WebSocket, s: Arc<AppState>, seat: Option<&Sea
         return;
     }
     let mut frames = s.frames.subscribe();
-    let mut flow = Flow::new(s.rate.register(), s.rate.max_kbps());
+    let mut flow = Flow::new(s.rate.register());
     s.keyreq.request();
     let mut synced = false;
     let mut key_requested = true;
     let mut last_stats = Instant::now() - Duration::from_secs(60);
     let mut owners = s.viewers.watch();
+    let mut heartbeat = Heartbeat::new();
     loop {
         tokio::select! {
+            _ = crate::mode::wait_for(crate::mode::Mode::Control) => {
+                tracing::info!("modo Control: se corta el vídeo");
+                return;
+            }
+            _ = heartbeat.tick() => {
+                if heartbeat.dead() || socket.send(Message::Ping(Default::default())).await.is_err() {
+                    tracing::info!("visor de vídeo sin responder: se suelta");
+                    return;
+                }
+            }
             by = lost_seat(&mut owners, seat) => {
                 if let Some(by) = by {
                     tracing::info!("el monitor pasa a {by}");
@@ -240,7 +349,7 @@ async fn stream_video(mut socket: WebSocket, s: Arc<AppState>, seat: Option<&Sea
                 }
                 return;
             }
-            msg = socket.recv() => match msg {
+            msg = socket.recv() => match heartbeat.seen(msg) {
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return,
                 Some(Ok(Message::Text(t))) => {
                     if t.as_str() == "keyframe" {
@@ -274,6 +383,10 @@ async fn stream_video(mut socket: WebSocket, s: Arc<AppState>, seat: Option<&Sea
                     Err(broadcast::error::RecvError::Closed) => return,
                 };
                 flow.tick();
+                if flow.dead() {
+                    tracing::info!("visor sin responder hace {:?}: se suelta", Flow::DEAD_AFTER);
+                    return;
+                }
                 if flow.congested() {
                     // Saltar este frame rompe la cadena de referencias: hará
                     // falta un keyframe, pero sólo cuando se vacíe el enlace.
@@ -303,6 +416,41 @@ async fn stream_video(mut socket: WebSocket, s: Arc<AppState>, seat: Option<&Sea
     }
 }
 
+/// Latido de un WebSocket: ping cada 1,5 s; sin nada del visor en 6 s (ni
+/// el pong, que todos los clientes contestan) la conexión está muerta. Pasa
+/// al cambiar la tablet de red: sin esto el socket viejo seguía «abierto»
+/// minutos, ocupando el monitor y frenando el bitrate.
+struct Heartbeat {
+    interval: tokio::time::Interval,
+    last_rx: Instant,
+}
+
+impl Heartbeat {
+    const EVERY: Duration = Duration::from_millis(1500);
+    const DEAD_AFTER: Duration = Duration::from_secs(6);
+
+    fn new() -> Self {
+        let mut interval = tokio::time::interval(Self::EVERY);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        Self { interval, last_rx: Instant::now() }
+    }
+
+    async fn tick(&mut self) {
+        self.interval.tick().await;
+    }
+
+    fn dead(&self) -> bool {
+        self.last_rx.elapsed() > Self::DEAD_AFTER
+    }
+
+    fn seen<T>(&mut self, msg: Option<Result<Message, T>>) -> Option<Result<Message, T>> {
+        if matches!(msg, Some(Ok(_))) {
+            self.last_rx = Instant::now();
+        }
+        msg
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct Ack {
     ack: u64,
@@ -316,6 +464,13 @@ struct ViewerStats {
 /// Control de congestión de un visor WebSocket, guiado por el retraso
 /// (como el de WebRTC): el retraso envío→ack crece antes de perder nada, así
 /// que se baja el bitrate en cuanto sube y sólo se saltan frames si se dispara.
+///
+/// Por WiFi el retraso tiene picos que no son congestión: la radio del
+/// visor se duerme entre frames sueltos (pantalla quieta) y tarda en
+/// despertar. Por eso no se mira el retraso a secas sino la *cola*: lo que
+/// sobra sobre el mínimo de los últimos segundos, descontado lo que tarda el
+/// propio frame en pasar. Y si casi no se está enviando (pantalla quieta) un
+/// pico no puede ser enlace lleno: no se baja la calidad por eso.
 struct Flow {
     rate: ClientRate,
     max_kbps: u32,
@@ -324,34 +479,51 @@ struct Flow {
     inflight_bytes: usize,
     /// Activo desde el primer ack (un visor antiguo sin acks no se limita).
     acks_seen: bool,
+    last_ack: Instant,
     cap_kbps: u32,
     delivered: usize,
     window: Instant,
     goodput_kbps: f64,
     skipped_in_window: bool,
-    /// Mayor retraso envío→confirmación en la ventana actual.
-    max_delay: Duration,
+    /// Mayor y menor retraso «de red» (sin el tiempo de envío del frame) en
+    /// la ventana actual.
+    max_excess: Duration,
+    min_excess: Duration,
+    /// Mínimos de las últimas ventanas: la base sin cola.
+    base_history: VecDeque<Duration>,
+    /// Ventanas seguidas con cola alta (para no bajar por un solo pico).
+    high_windows: u32,
 }
 
 impl Flow {
     /// Edad máxima del frame más antiguo sin confirmar antes de saltar frames.
     const MAX_DELAY: Duration = Duration::from_millis(300);
-    /// Por encima: bajar el bitrate. Por debajo de la mitad: subirlo.
-    const TARGET_DELAY: Duration = Duration::from_millis(80);
+    /// Cola por encima: bajar el bitrate. Por debajo de la mitad: subirlo.
+    const TARGET_QUEUE: Duration = Duration::from_millis(60);
+    /// Ventanas de 500 ms que recuerda la base (10 s).
+    const BASE_WINDOWS: usize = 20;
+    /// Sin ningún ack en este tiempo el visor está muerto (cambió de red,
+    /// se durmió): se suelta, para que no frene el bitrate de los demás.
+    const DEAD_AFTER: Duration = Duration::from_secs(4);
 
-    fn new(rate: ClientRate, max_kbps: u32) -> Self {
+    fn new(rate: ClientRate) -> Self {
+        let max_kbps = rate.max_kbps();
         Self {
             rate,
             max_kbps,
             inflight: VecDeque::new(),
             inflight_bytes: 0,
             acks_seen: false,
+            last_ack: Instant::now(),
             cap_kbps: max_kbps,
             delivered: 0,
             window: Instant::now(),
             goodput_kbps: 0.0,
             skipped_in_window: false,
-            max_delay: Duration::ZERO,
+            max_excess: Duration::ZERO,
+            min_excess: Duration::MAX,
+            base_history: VecDeque::new(),
+            high_windows: 0,
         }
     }
 
@@ -360,14 +532,26 @@ impl Flow {
         self.inflight_bytes += bytes;
     }
 
+    /// Lo que tarda un frame de `bytes` en salir a la velocidad máxima. Con
+    /// el límite actual no: si está bajo, cualquier frame «tardaría» más de lo
+    /// que tardó, la base quedaría en 0 y el retraso fijo del camino (≈70 ms
+    /// por WiFi) se contaría como cola para siempre.
+    fn send_time(&self, bytes: usize) -> Duration {
+        let kbps = self.max_kbps.max(crate::encoder::MIN_KBPS) as f64;
+        Duration::from_secs_f64(bytes as f64 * 8.0 / (kbps * 1000.0))
+    }
+
     fn on_ack(&mut self, pts: u64) {
         self.acks_seen = true;
+        self.last_ack = Instant::now();
         while let Some(&(p, bytes, _)) = self.inflight.front() {
             if p > pts {
                 break;
             }
             if let Some((_, _, sent)) = self.inflight.pop_front() {
-                self.max_delay = self.max_delay.max(sent.elapsed());
+                let excess = sent.elapsed().saturating_sub(self.send_time(bytes));
+                self.max_excess = self.max_excess.max(excess);
+                self.min_excess = self.min_excess.min(excess);
             }
             self.inflight_bytes -= bytes;
             self.delivered += bytes;
@@ -386,6 +570,10 @@ impl Flow {
                 || self.inflight.front().is_some_and(|f| f.2.elapsed() > Self::MAX_DELAY))
     }
 
+    fn dead(&self) -> bool {
+        self.acks_seen && !self.inflight.is_empty() && self.last_ack.elapsed() > Self::DEAD_AFTER
+    }
+
     fn drained(&self) -> bool {
         !self.acks_seen || self.inflight_bytes < self.budget() / 2
     }
@@ -402,11 +590,20 @@ impl Flow {
         self.set_cap(new as u32);
     }
 
-    /// Cada 500 ms: medir lo entregado y ajustar según el retraso.
+    /// Cada 500 ms: medir lo entregado y ajustar según la cola.
     fn tick(&mut self) {
         let dt = self.window.elapsed().as_secs_f64();
         if dt < 0.5 {
             return;
+        }
+        // El máximo sigue a la resolución y los fps del codificador.
+        let max = self.rate.max_kbps();
+        if max != self.max_kbps {
+            if self.cap_kbps >= self.max_kbps {
+                self.cap_kbps = max; // estaba al tope: sigue al tope
+            }
+            self.max_kbps = max;
+            self.set_cap(self.cap_kbps);
         }
         let measured = self.delivered as f64 * 8.0 / dt / 1000.0;
         self.goodput_kbps = if self.goodput_kbps == 0.0 {
@@ -414,21 +611,42 @@ impl Flow {
         } else {
             0.6 * self.goodput_kbps + 0.4 * measured
         };
+        if self.min_excess != Duration::MAX {
+            self.base_history.push_back(self.min_excess);
+            if self.base_history.len() > Self::BASE_WINDOWS {
+                self.base_history.pop_front();
+            }
+        }
+        let base = self.base_history.iter().min().copied().unwrap_or_default();
+        let queue = self.max_excess.saturating_sub(base);
+        // Enviando menos de un tercio del límite el enlace no está lleno:
+        // un retraso alto ahí es la WiFi despertando, no cola.
+        let app_limited = measured < self.cap_kbps as f64 / 3.0;
         if self.acks_seen && !self.skipped_in_window {
-            if self.max_delay > Self::TARGET_DELAY {
-                self.set_cap(self.cap_kbps * 85 / 100);
-            } else if self.max_delay < Self::TARGET_DELAY / 2 && self.cap_kbps < self.max_kbps {
-                self.set_cap(self.cap_kbps + (self.cap_kbps / 10).max(250));
+            if queue > Self::TARGET_QUEUE && !app_limited {
+                self.high_windows += 1;
+                if self.high_windows >= 2 {
+                    self.set_cap(self.cap_kbps * 85 / 100);
+                }
+            } else {
+                self.high_windows = 0;
+                if queue < Self::TARGET_QUEUE / 2 && self.cap_kbps < self.max_kbps {
+                    // Sin carga se vuelve rápido a la calidad máxima.
+                    let step = if app_limited { self.cap_kbps / 4 } else { self.cap_kbps / 10 };
+                    self.set_cap(self.cap_kbps + step.max(250));
+                }
             }
         }
         tracing::debug!(
-            "visor: entregado {measured:.0} kbit/s, límite {} kbit/s, retraso máx {:?}, en vuelo {} KB",
+            "visor: entregado {measured:.0} kbit/s, límite {} kbit/s, cola {:?} (base {:?}), en vuelo {} KB",
             self.cap_kbps,
-            self.max_delay,
+            queue,
+            base,
             self.inflight_bytes / 1024
         );
         self.delivered = 0;
-        self.max_delay = Duration::ZERO;
+        self.max_excess = Duration::ZERO;
+        self.min_excess = Duration::MAX;
         self.window = Instant::now();
         self.skipped_in_window = false;
     }
@@ -449,6 +667,9 @@ async fn ws_input(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Query(q): Query<ViewerQuery>,
 ) -> Response {
+    if !q.wants_extra() && let Some(r) = in_control() {
+        return r;
+    }
     ws.on_upgrade(move |mut socket| async move {
         let mut seat = None;
         if q.seat.is_some() {
@@ -457,8 +678,16 @@ async fn ws_input(
             let _ = socket.send(Message::Text(json!({ "type": "seated" }).to_string().into())).await;
         }
         let mut owners = s.viewers.watch();
+        let mut heartbeat = Heartbeat::new();
         loop {
             tokio::select! {
+                _ = crate::mode::wait_for(crate::mode::Mode::Control) => break,
+                _ = heartbeat.tick() => {
+                    if heartbeat.dead() || socket.send(Message::Ping(Default::default())).await.is_err() {
+                        tracing::info!("visor de entrada sin responder: se suelta el monitor");
+                        break;
+                    }
+                }
                 by = lost_seat(&mut owners, seat.as_ref()) => {
                     if let Some(by) = by {
                         tracing::info!("el monitor pasa a {by}");
@@ -466,7 +695,7 @@ async fn ws_input(
                     }
                     break;
                 }
-                msg = socket.recv() => match msg {
+                msg = socket.recv() => match heartbeat.seen(msg) {
                     Some(Ok(Message::Text(t))) => on_input(&s, q.client.as_deref(), &t),
                     Some(Ok(_)) => {}
                     _ => break,

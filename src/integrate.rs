@@ -41,13 +41,15 @@ fn program() -> Result<PathBuf> {
     if let Some(a) = std::env::var_os("APPIMAGE") {
         return Ok(PathBuf::from(a));
     }
-    Ok(std::env::current_exe()?)
+    Ok(crate::self_exe()?)
 }
 
 /// `encaje --integrar`: crea o pone al día los accesos directos de los
 /// aparatos conectados. Las apps que ya no están se borran.
 pub fn run() -> Result<()> {
-    for serial in app_window::devices()? {
+    // Por WiFi es el mismo aparato que ya se integró por cable (los accesos
+    // guardan la serie USB y wireless::resolve la traduce).
+    for serial in app_window::devices()?.into_iter().filter(|s| !crate::wireless::is_wifi_serial(s)) {
         match device(&serial) {
             Ok(n) => println!("{serial}: {n} apps en el menú"),
             Err(e) => eprintln!("{serial}: {e:#}"),

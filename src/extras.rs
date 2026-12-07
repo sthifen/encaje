@@ -99,7 +99,7 @@ impl Extras {
     }
 
     fn spawn(&self, slot: usize, port: u16) -> std::io::Result<Child> {
-        let mut cmd = Command::new(std::env::current_exe()?);
+        let mut cmd = Command::new(crate::self_exe()?);
         cmd.args(&self.args)
             .args(["--no-usb", "--port", &port.to_string(), "--extra-monitor", &(slot + 1).to_string()])
             .stdin(std::process::Stdio::null())

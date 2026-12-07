@@ -11,6 +11,7 @@ mod adb;
 mod app_window;
 mod audio;
 mod backend;
+mod borde_estilo;
 mod capture;
 mod clipboard;
 mod diagnose;
@@ -25,13 +26,21 @@ mod h264;
 mod input_only;
 mod integrate;
 mod lan;
+mod media_link;
 mod memguard;
+mod mode;
 mod notch;
+mod setup;
+mod shortcut;
+mod tray;
+mod pc_apps;
+mod phone_notes;
 mod overlay;
 mod rtc_peer;
 mod server;
 mod viewers;
 mod webcam;
+mod wireless;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -57,9 +66,10 @@ struct Args {
     /// Máximo de fotogramas por segundo cuando siguen al visor
     #[arg(long, default_value_t = 120)]
     max_fps: u32,
-    /// Bitrate máximo en kbit/s (baja solo si la red no da para más)
-    #[arg(long, default_value_t = 12000)]
-    bitrate: u32,
+    /// Bitrate máximo en kbit/s (baja solo si la red no da para más). Sin
+    /// él, se calcula según la resolución y los fps (8–40 Mbit/s)
+    #[arg(long)]
+    bitrate: Option<u32>,
     /// Codificador H.264
     #[arg(long, value_enum, default_value_t = encoder::EncoderKind::Auto)]
     encoder: encoder::EncoderKind,
@@ -76,6 +86,11 @@ struct Args {
     /// y el ratón y el teclado pasan a ella al entrar en el monitor virtual
     #[arg(long, visible_alias = "solo-entrada")]
     input_only: bool,
+    /// Modo con el que arranca el servidor normal: `monitor` (por defecto) o
+    /// `control`. Se cambia en caliente con SIGUSR1 (Control) y SIGUSR2
+    /// (Monitor) sin quitar el monitor virtual.
+    #[arg(long, value_parser = ["monitor", "control"])]
+    modo: Option<String>,
     /// Ventana para elegir el modo (la usa el acceso directo del menú)
     #[arg(long)]
     gui: bool,
@@ -128,14 +143,30 @@ struct Args {
     #[arg(long)]
     preparar_camara: bool,
 
-    /// Abre el notch (o lo cierra si ya está abierto). Lo lanza la pastilla
-    /// de la barra.
+    /// El borde de Encaje: una rayita bajo la barra de arriba que, al pasar
+    /// el ratón, despliega tus aparatos, sus apps, la cámara, el audio… Se
+    /// queda abierto (arranca con la sesión).
+    #[arg(long, visible_alias = "notch")]
+    borde: bool,
+    /// El cuadro grande de Encaje: una ventana con todo (monitor, control,
+    /// aparatos, cámara, audio, música), como la del Encaje original.
     #[arg(long)]
-    notch: bool,
+    cuadro: bool,
+    /// Con --cuadro: desplegarlo junto a este punto (X,Y: donde está el ícono
+    /// de la bandeja) y cerrarlo al hacer clic fuera, como un menú.
+    #[arg(long, requires = "cuadro", value_name = "X,Y")]
+    cerca: Option<String>,
+    /// Con --borde: desplegarlo al abrir (o desplegar el que ya está
+    /// corriendo). Es lo que hace la entrada del menú.
+    #[arg(long, requires = "borde")]
+    abrir: bool,
+    /// La ventana de primeros pasos (atajo, tablet y app)
+    #[arg(long)]
+    primeros_pasos: bool,
+    /// Pedir al escritorio el atajo de teclado que abre Encaje
+    #[arg(long, hide = true)]
+    atajo: bool,
 
-    /// Con --notch: dónde está la pastilla (X,Y del centro de arriba).
-    #[arg(long, value_name = "X,Y", requires = "notch")]
-    en: Option<String>,
     /// Sin escritorio: transmite una imagen sintética (pruebas de estrés y
     /// de rendimiento en contenedores)
     #[arg(long, visible_alias = "test-source", hide = true)]
@@ -163,7 +194,43 @@ async fn abandoned(viewers: &viewers::Viewers, extra: bool) {
 /// Lo que espera un monitor extra a que vuelva su tablet.
 const EXTRA_MONITOR_GRACE: std::time::Duration = std::time::Duration::from_secs(20);
 
+/// Ruta de este ejecutable para lanzar hijos. Si se recompiló mientras corría,
+/// Linux la da con " (deleted)" al final y lanzar falla con ENOENT; en ese caso
+/// se usa el archivo nuevo que quedó en la misma ruta.
+pub fn self_exe() -> std::io::Result<std::path::PathBuf> {
+    let exe = std::env::current_exe()?;
+    if exe.exists() {
+        return Ok(exe);
+    }
+    let s = exe.to_string_lossy();
+    match s.strip_suffix(" (deleted)") {
+        Some(orig) if std::path::Path::new(orig).exists() => Ok(orig.into()),
+        _ => Ok(exe),
+    }
+}
+
+/// Que los descriptores heredados (del 3 en adelante) no pasen a los hijos.
+/// El AppImage deja abierto el fd 1023 hacia su punto de montaje: sin esto,
+/// cada Encaje relanzado (y el servidor de adb) lo heredaba, el montaje
+/// viejo quedaba ocupado y su proceso del AppImage no se cerraba nunca: se
+/// iban juntando `encaje.appimage --borde` sueltos con cada reinicio.
+fn no_heredar_fds() {
+    let Ok(dir) = std::fs::read_dir("/proc/self/fd") else { return };
+    let fds: Vec<i32> = dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok()).filter(|&fd| fd > 2).collect();
+    for fd in fds {
+        // SAFETY: solo se marca FD_CLOEXEC; si el fd ya no existe (el de
+        // read_dir, ya cerrado) fcntl devuelve error y no pasa nada.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    no_heredar_fds();
     // RUST_LOG permite más detalle, p. ej. RUST_LOG=debug. El registro va a
     // stderr: stdout queda para los eventos de la interfaz.
     //
@@ -190,8 +257,21 @@ fn main() -> Result<()> {
     if args.diagnostico {
         return diagnose::run_cli();
     }
-    if args.notch {
-        return notch::run(args.en.as_deref());
+    if args.primeros_pasos {
+        return setup::run();
+    }
+    if args.atajo {
+        return shortcut::run_cli();
+    }
+    if args.cuadro {
+        let cerca = args.cerca.as_deref().and_then(|c| {
+            let (x, y) = c.split_once(',')?;
+            Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+        });
+        return notch::run_cuadro(cerca);
+    }
+    if args.borde {
+        return notch::run(args.abrir);
     }
     if args.camara {
         return webcam::run(args.frontal);
@@ -273,8 +353,46 @@ async fn serve(args: Args) -> Result<()> {
         .await
         .with_context(|| format!("no se pudo escuchar en {addr}"))?;
 
+    if args.extra_monitor.is_none() {
+        lan::spawn_beacon(args.port);
+    }
+
     let env = backend::Environment::detect();
     tracing::info!("sesión: {} / escritorio: {}", env.session_type, env.desktop);
+
+    let can_extend = args.extra_monitor.is_none()
+        && (args.fuente_prueba || env.kind_or_probe().await == Some(backend::Desktop::Gnome));
+    if !args.no_usb {
+        let extra_ports = if can_extend { extras::ports(args.port).to_vec() } else { Vec::new() };
+        tokio::spawn(adb::watch(args.port, extra_ports));
+    }
+
+    // El monitor principal no se crea hasta que alguien entra (ver
+    // server::lobby). Los extra sí de una vez: los pide una tablet ya conectada.
+    if args.extra_monitor.is_none() {
+        mode::init(if args.modo.as_deref() == Some("control") { mode::Mode::Control } else { mode::Mode::Monitor });
+    }
+    // Los monitores extra cuelgan del principal; ya en la sala de espera
+    // se pueden pedir (ver server::lobby).
+    let extras = Arc::new(extras::Extras::new(args.port, can_extend));
+    let listener = if args.extra_monitor.is_none() {
+        let std_listener = listener.into_std()?;
+        let waiting = tokio::net::TcpListener::from_std(std_listener.try_clone()?)?;
+        tokio::select! {
+            r = server::lobby(waiting, (width, height), extras.clone()) => r?,
+            _ = tokio::signal::ctrl_c() => return Ok(()),
+        }
+        tokio::net::TcpListener::from_std(std_listener)?
+    } else {
+        listener
+    };
+    // Si se entra por Control, el monitor se crea ya a la medida de la tablet.
+    let (width, height) = match fixed {
+        None if mode::is_control() && !args.fuente_prueba => {
+            input_only::tablet_monitor_size().await.unwrap_or((width, height))
+        }
+        _ => (width, height),
+    };
 
     if let Some(n) = args.extra_monitor {
         backend::layout::set_extra_monitor(n);
@@ -288,11 +406,11 @@ async fn serve(args: Args) -> Result<()> {
 
     // Captura → codificador (hilos nativos) → broadcast a clientes (tokio).
     let slot = Arc::new(capture::FrameSlot::default());
-    let capture = if args.fuente_prueba {
+    let capture = Arc::new(if args.fuente_prueba {
         capture::spawn_test(width, height, fps, slot.clone())
     } else {
         capture::spawn(display.node_id(), width, height, fps, display.capture_follows_output(), slot.clone(), true)
-    };
+    });
     let (frames_tx, _) = broadcast::channel(8);
     let keyreq = encoder::KeyframeRequest::default();
     let rate = encoder::BitrateControl::new(args.bitrate);
@@ -303,7 +421,7 @@ async fn serve(args: Args) -> Result<()> {
         encoder::EncoderSettings {
             kind: args.encoder,
             fps: capture.fps.clone(),
-            bitrate_kbps: args.bitrate,
+            bitrate_kbps: rate.max_kbps(),
             rate: rate.clone(),
         },
     );
@@ -334,12 +452,6 @@ async fn serve(args: Args) -> Result<()> {
         }
     });
 
-    let can_extend = args.extra_monitor.is_none()
-        && (args.fuente_prueba || env.kind_or_probe().await == Some(backend::Desktop::Gnome));
-    if !args.no_usb {
-        let extra_ports = if can_extend { extras::ports(args.port).to_vec() } else { Vec::new() };
-        tokio::spawn(adb::watch(args.port, extra_ports));
-    }
     let viewers = Arc::new(viewers::Viewers::new());
 
     let state = server::AppState {
@@ -352,8 +464,32 @@ async fn serve(args: Args) -> Result<()> {
         auto_size: fixed.is_none(),
         auto_fps: args.fps.is_none().then_some(args.max_fps),
         viewers: viewers.clone(),
-        extras: Arc::new(extras::Extras::new(args.port, can_extend)),
+        extras,
     };
+    // Control encima del mismo monitor (ver mode.rs).
+    if args.extra_monitor.is_none() && !args.no_usb {
+        let (d, c) = (display.clone(), state.capture.clone());
+        tokio::spawn(async move {
+            let mut kit = None;
+            loop {
+                mode::wait_for(mode::Mode::Control).await;
+                if kit.is_none() {
+                    match input_only::Kit::new() {
+                        Ok(k) => kit = Some(k),
+                        Err(e) => {
+                            tracing::warn!("Control no disponible: {e:#}");
+                            mode::set(mode::Mode::Monitor);
+                            continue;
+                        }
+                    }
+                }
+                if let Some(kit) = kit.as_mut() {
+                    input_only::run_shared(kit, d.clone(), c.clone()).await;
+                }
+                mode::wait_for(mode::Mode::Monitor).await;
+            }
+        });
+    }
     for ip in lan::addresses() {
         tracing::info!("visor por WiFi en http://{ip}:{}", addr.port());
     }
@@ -377,6 +513,7 @@ async fn serve(args: Args) -> Result<()> {
         tracing::warn!("el monitor tardó en cerrarse; se sale igual");
     }
     tracing::info!("cerrado en {} ms", t.elapsed().as_millis());
+    mode::clear();
     if closed? {
         anyhow::bail!("{}", backend::CLOSED_MESSAGE);
     }
